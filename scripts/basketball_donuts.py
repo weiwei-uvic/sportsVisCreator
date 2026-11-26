@@ -1,48 +1,71 @@
 #!/usr/bin/env python3
 """
-basketball_donuts.py
-====================
-Segment and track every basketball player with SAM 3 (video mode), then paint
-a perspective-correct donut gauge on the floor under TWO chosen players. The
-rings are occluded by every player (and referee) standing on them, and follow
-the broadcast camera as it pans and zooms.
+basketball_donuts_frames.py
+===========================
+Donut rings under two basketball players, for small GPUs (about 6 GB) and
+FIXED-camera clips.
 
-Needs tennis_donuts.py in the same folder (it reuses its ring renderer).
+SAM 3 runs in image mode, one frame at a time with only the detector loaded,
+so GPU memory stays flat however long the clip is or however many players are
+on court. Player identities are kept by this script's own tracker, which
+matches players frame to frame by mask overlap, court position and jersey
+colour. Then a donut ring is painted on the floor under TWO chosen players,
+occluded by everyone standing on it.
+
+Standalone: needs only SAM 3, OpenCV, NumPy and tqdm (SciPy optional).
 
 Pipeline
 --------
-1. SAM 3 video predictor, text prompt "basketball player": detects all players
-   on the first frame, keeps detecting newcomers, and tracks each one with a
-   stable object ID through the clip. Results are cached per clip.
-2. You pick the two target players by their SAM 3 IDs (a labelled preview
-   image is written for this, or click them with --pick).
-3. Court calibration: 4 court landmarks clicked or given on the first frame.
-   After that, the camera is followed automatically. Floor/background
-   features (players masked out) are tracked frame to frame and the
-   court-to-image mapping is updated. If tracking is lost (camera cut or
-   replay), drawing pauses and resumes when the original view comes back.
-4. For each target, the floor point under the body centre is projected onto
-   the court, smoothed, and the ring is drawn there, occluded by all masks.
+1. Court calibration on the first clip frame (4 court landmarks, see
+   below). The camera is assumed not to move.
+2. SAM 3 image model, prompts "basketball player" and "referee", frame by
+   frame (the image is encoded once and both prompts reuse it). Results
+   are cached per frame (shared with any other run on the same video and
+   prompt), so it only ever runs once per frame.
+3. Referees occlude the rings and are shown as REF, but never get player
+   IDs. A person found by both prompts gets the higher-scoring label.
+   People whose feet are off the court (bench, crowd) are ignored for
+   identity, but still occlude the rings.
+4. Identity tracking assigns stable IDs. A player hidden behind others keeps
+   their ID for up to --max-age frames.
+5. You choose the two players by ID (preview image or --pick), then the
+   rings are rendered.
 
 Usage
 -----
-    # 1st run: tracks everyone with SAM 3, writes match_out_ids.jpg, then stops
-    python basketball_donuts.py match.mp4 match_out.mp4 --court-preset left-half
+    # 1st run: calibrate, segment, track; writes out_ids.jpg and stops
+    python basketball_donuts_frames.py game.mp4 out.mp4 --start 1500 --max-frames 300 \
+        --court-preset left-half --bf16-weights
 
-    # look at match_out_ids.jpg, then pick the two players by ID (SAM 3 is not
-    # run again, results come from the cache):
-    python basketball_donuts.py match.mp4 match_out.mp4 --court-preset left-half \
-        --court "412,288;1260,301;1700,860;95,840" --targets 3 7 --values 0.25 0.6
+    # pick the two players by ID (no SAM 3 needed any more)
+    python basketball_donuts_frames.py game.mp4 out.mp4 --start 1500 --max-frames 300 \
+        --court-preset left-half --court "x,y;x,y;x,y;x,y" --targets 4 9 --values 0.25 0.6
 
-    # or click the two players instead of typing IDs:
-    python basketball_donuts.py match.mp4 match_out.mp4 --pick ...
+Donuts only (white background, no game footage):
+    python basketball_donuts_frames.py game.mp4 out.mp4 --start 1500 --max-frames 300 \
+        --court-preset left-half --court "x,y;x,y;x,y;x,y" --targets 4 9 --values 0.25 0.6 --donuts-only
+
+Changing targets over time
+--------------------------
+--targets-csv file.csv with columns frame,id1,id2. Each row sets the two
+target IDs from that frame (absolute video frame number) until the next row;
+an empty cell means no ring in that slot:
+
+    frame,id1,id2
+    1500,4,9
+    1620,4,7
+    1700,,7
+
+Ring colours/values belong to the slot: p1 of --values/--values-csv is used
+for id1, p2 for id2. When a slot switches player, its ring jumps straight to
+the new player. Get the IDs from the preview or basketball_ids_video.py.
 
 Court calibration
 -----------------
-Coordinates are in metres. Origin is the far-left corner of the court as seen
-on screen, x runs along the court to the right and y runs towards the camera.
-Click or list 4 points in this order (same as tennis): FAR-LEFT, FAR-RIGHT,
-NEAR-RIGHT, NEAR-LEFT, for the rectangle chosen with --court-preset:
+Coordinates are in metres. Origin is the far-left court corner as seen on
+screen, x runs along the court to the right and y runs towards the camera.
+Click or list 4 points in this order: FAR-LEFT, FAR-RIGHT, NEAR-RIGHT,
+NEAR-LEFT, for the rectangle chosen with --court-preset:
 
     full        whole court (4 corners)
     left-half   left baseline corners + both ends of the half-court line
@@ -50,57 +73,149 @@ NEAR-RIGHT, NEAR-LEFT, for the rectangle chosen with --court-preset:
     left-paint  4 corners of the left painted area (key)
     right-paint 4 corners of the right painted area (key)
 
-A bigger rectangle gives a more accurate result. Use the half that is fully in
-view on the first frame. --rules fiba (default, 28 x 15 m) or nba (28.65 x 15.24 m).
-
-Advanced: give any 4+ landmarks yourself as "u,v=X,Y" pairs (pixel = metres):
+--rules fiba (default, 28 x 15 m) or nba (28.65 x 15.24 m).
+Advanced: any 4+ landmarks as "u,v=X,Y" pairs (pixels = metres), e.g.
     --court "412,288=0,0;1260,301=14,0;1700,860=14,15;95,840=0,15"
 
-Clips
------
-SAM 3 video mode loads the whole clip into memory and tracks it in one pass.
-Work on one possession or camera shot at a time with --start/--max-frames
-(e.g. 10-30 s). Each clip gets its own cache.
-
-Values
-------
---values A B          fixed values for target 1 and target 2 (0..1)
---values-csv file     columns frame,p1,p2 (interpolated between rows)
+IDs depend on the clip start, so keep --start the same between the preview
+run and the render run.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import os
+import sys
+import time
+import csv
+import hashlib
+import json
 import re
 import shutil
-import sys
+import subprocess
 import threading
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import cv2
 import numpy as np
 from tqdm import tqdm
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tennis_donuts import (  # noqa: E402  (shared ring renderer & helpers)
-    DonutStyle,
-    PlayerTrack,
-    build_occluder,
-    click_court_corners,
-    ground_point,
-    render_donut,
-    to_court,
-    to_image,
-    video_fingerprint,
-)
+# ===========================================================================
+# SAM 3 image segmentation (frame by frame)
+# ===========================================================================
+
+
+@dataclass
+class Detection:
+    mask: np.ndarray  # bool HxW
+    score: float
+
+
+class Sam3PersonSegmenter:
+    """Thin wrapper around the official SAM 3 image API (facebookresearch/sam3)."""
+
+    def __init__(self, prompt: str = "basketball player", device: str = "cuda", bf16_weights: bool = False):
+        import torch
+        from PIL import Image  # noqa: F401  (imported here so the module loads without SAM 3)
+        from sam3.model_builder import build_sam3_image_model
+        from sam3.model.sam3_image_processor import Sam3Processor
+
+        self.torch = torch
+        self.prompt = prompt
+        self.device = device
+        model = build_sam3_image_model()
+        if bf16_weights:
+            # halves the weights' GPU memory (~3.4 GB -> ~1.7 GB) for small GPUs
+            model = cast_weights_bf16(model)
+        self.processor = Sam3Processor(model)
+        self.use_amp = device.startswith("cuda") and torch.cuda.is_available()
+
+    def __call__(self, frame_bgr: np.ndarray) -> list[Detection]:
+        return self.segment(frame_bgr, [self.prompt])[self.prompt]
+
+    def segment(self, frame_bgr: np.ndarray, prompts: list[str]) -> dict[str, list[Detection]]:
+        """Run several text prompts on one frame; the image is encoded only once."""
+        from PIL import Image
+
+        torch = self.torch
+        h, w = frame_bgr.shape[:2]
+        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+
+        ctx = (torch.autocast("cuda", dtype=torch.bfloat16) if self.use_amp
+               else torch.autocast("cpu", enabled=False))
+        results = {}
+        with torch.inference_mode(), ctx:
+            state = self.processor.set_image(image)
+            for prompt in prompts:
+                out = self.processor.set_text_prompt(state=state, prompt=prompt)
+                results[prompt] = self._to_dets(out, h, w)
+        return results
+
+    @staticmethod
+    def _to_dets(out, h: int, w: int) -> list[Detection]:
+        masks = _to_numpy(out["masks"])
+        scores = _to_numpy(out["scores"]).reshape(-1)
+        if masks.size == 0:
+            return []
+        if masks.ndim == 4:          # (N, 1, H, W)
+            masks = masks[:, 0]
+        if masks.ndim == 2:          # single mask
+            masks = masks[None]
+
+        dets = []
+        for m, s in zip(masks, scores):
+            m = m.astype(np.float32)
+            if m.shape != (h, w):
+                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+            dets.append(Detection(mask=m > 0.5, score=float(s)))
+        return dets
+
+
+def cast_weights_bf16(model):
+    """
+    Store a SAM 3 model's weights in bfloat16 (about half the GPU memory).
+
+    SAM 3 turns automatic mixed precision off in a few places (e.g. its
+    decoder's feed-forward layers), where a float32 input would then hit a
+    bfloat16 weight and fail. A pre-hook on every layer that owns weights
+    converts floating-point inputs to that layer's dtype, so the whole model
+    runs consistently in bfloat16.
+    """
+    import torch
+
+    model.to(torch.bfloat16)
+
+    def match_dtype(module, args, kwargs):
+        dt = module._weights_dtype
+
+        def cast(x):
+            if torch.is_tensor(x) and x.is_floating_point() and x.dtype != dt:
+                return x.to(dt)
+            return x
+
+        return tuple(cast(a) for a in args), {k: cast(v) for k, v in kwargs.items()}
+
+    for m in model.modules():
+        p = next(m.parameters(recurse=False), None)
+        if p is not None and p.is_floating_point():
+            m._weights_dtype = p.dtype
+            m.register_forward_pre_hook(match_dtype, with_kwargs=True)
+    return model
+
+
+def _to_numpy(x) -> np.ndarray:
+    if hasattr(x, "detach"):
+        return x.detach().float().cpu().numpy()
+    return np.asarray(x)
+
 
 # ===========================================================================
-# Court
+# Court geometry & calibration
 # ===========================================================================
+
+
 COURTS = {
     #        length  width  key width  key depth (from baseline)
     "fiba": dict(L=28.0, W=15.0, kw=4.9, kd=5.8),
@@ -151,6 +266,52 @@ def calibrate(frame: np.ndarray, args, court: dict) -> tuple[np.ndarray, np.ndar
     return cv2.getPerspectiveTransform(world, img), img
 
 
+def click_court_corners(frame: np.ndarray) -> np.ndarray:
+    """Let the user click the 4 court corners on the first frame."""
+    labels = ["FAR-LEFT", "FAR-RIGHT", "NEAR-RIGHT", "NEAR-LEFT"]
+    pts: list[tuple[int, int]] = []
+    win = "Click court corners (Backspace=undo, Enter=done, Esc=quit)"
+
+    def on_mouse(event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 4:
+            pts.append((x, y))
+
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(win, on_mouse)
+    while True:
+        vis = frame.copy()
+        for i, p in enumerate(pts):
+            cv2.circle(vis, p, 6, (0, 255, 255), -1, cv2.LINE_AA)
+            cv2.putText(vis, labels[i], (p[0] + 8, p[1] - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA)
+        if len(pts) > 1:
+            cv2.polylines(vis, [np.int32(pts)], len(pts) == 4, (0, 255, 255), 2, cv2.LINE_AA)
+        msg = f"Click {labels[len(pts)]} corner" if len(pts) < 4 else "Press Enter to confirm"
+        cv2.putText(vis, msg, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(vis, msg, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.imshow(win, vis)
+        k = cv2.waitKey(20) & 0xFF
+        if k in (13, 10) and len(pts) == 4:
+            break
+        if k == 8 and pts:
+            pts.pop()
+        if k == 27:
+            sys.exit("Aborted.")
+    cv2.destroyWindow(win)
+    print("Court corners:", ";".join(f"{x},{y}" for x, y in pts),
+          "(pass with --court to skip clicking next time)")
+    return np.float32(pts)
+
+
+def to_court(H_inv: np.ndarray, pt_img) -> np.ndarray:
+    p = cv2.perspectiveTransform(np.float32([[pt_img]]), H_inv)
+    return p[0, 0]
+
+
+def to_image(H: np.ndarray, pts_court: np.ndarray) -> np.ndarray:
+    return cv2.perspectiveTransform(pts_court.reshape(-1, 1, 2).astype(np.float32), H).reshape(-1, 2)
+
+
 def court_lines(court: dict) -> list[np.ndarray]:
     """Court markings (metres) for the --debug overlay."""
     L, W, kw, kd = court["L"], court["W"], court["kw"], court["kd"]
@@ -177,100 +338,403 @@ def draw_court(img: np.ndarray, H: np.ndarray, court: dict) -> None:
 
 
 # ===========================================================================
-# Camera tracking (broadcast camera pans / zooms)
+# Floor point under a player
 # ===========================================================================
-class CameraTracker:
+
+
+def ground_point(mask: np.ndarray, torso=(0.20, 0.55), feet_band=0.12,
+                 planted_tol=0.10) -> tuple[float, float] | None:
     """
-    Keeps the court->image homography up to date while the camera moves.
+    Point on the floor directly under the centre of the body silhouette.
 
-    Corners on the floor and background (with players masked out) are tracked
-    with optical flow from a keyframe. The keyframe-to-current homography
-    (RANSAC) is chained onto the keyframe's court->image mapping. When too few
-    points survive, the current frame becomes the new keyframe. When tracking
-    fails (cut / replay), it tries every frame to re-match ORB features
-    against the calibration frame and resumes when they match.
+    x: median column of the torso band (rows 20-55 % from the top of the mask),
+       i.e. the body's vertical axis. The median ignores an outstretched
+       racket arm.
+    y: floor line. The lowest 12 % of the mask (feet/lower legs) is split
+       into left/right of the body axis, and each side's lowest pixel is a
+       foot contact. Contacts within 10 % of body height of the lowest one
+       count as planted and are averaged (in a wide stance the back foot sits
+       higher in the image because of perspective). A clearly lifted foot is
+       ignored, so the ring stays on the floor between the planted feet.
+    """
+    ys, xs = np.nonzero(mask)
+    if len(ys) < 30:
+        return None
+    top, bot = int(ys.min()), int(ys.max())
+    height = bot - top + 1
+
+    band = (ys >= top + torso[0] * height) & (ys <= top + torso[1] * height)
+    cx = float(np.median(xs[band])) if band.sum() >= 10 else float(np.median(xs))
+
+    fb = ys >= bot - feet_band * height
+    fx, fy = xs[fb], ys[fb]
+    contacts = [float(fy[side].max()) for side in (fx < cx, fx >= cx) if side.sum() >= 5]
+    tol = max(2.0, planted_tol * height)
+    planted = [c for c in contacts if c >= bot - tol] or [float(bot)]
+    return cx, float(np.mean(planted))
+
+
+@dataclass
+class PlayerTrack:
+    side: str                       # "near" | "far"
+    pos: np.ndarray | None = None   # smoothed court position (m)
+    missing: int = 0
+    history: list = field(default_factory=list)
+
+    def update(self, new_pos: np.ndarray | None, alpha: float, max_missing: int):
+        if new_pos is None:
+            self.missing += 1
+            if self.missing > max_missing:
+                self.pos = None
+            return
+        self.missing = 0
+        if self.pos is None:
+            self.pos = new_pos.astype(np.float64)
+        else:
+            # snap if the jump is huge (e.g. new rally / wrong previous pick)
+            if np.linalg.norm(new_pos - self.pos) > 4.0:
+                self.pos = new_pos.astype(np.float64)
+            else:
+                self.pos = alpha * new_pos + (1 - alpha) * self.pos
+
+
+# ===========================================================================
+# Donut ring renderer
+# ===========================================================================
+
+
+@dataclass
+class DonutStyle:
+    outer_r: float = 0.85     # metres
+    ring_w: float = 0.28      # metres (white/red band)
+    outline: float = 0.045    # metres (black outline, each side)
+    start_deg: float = 90.0   # where the red arc starts: 0 = 12 o'clock (far baseline), 90 = 3 o'clock
+    opacity: float = 0.75      # 1 = solid, no court showing through
+    shade: float = 0.0        # 0 = exact flat colours (default), 1 = follow court lighting/shadows
+    soften: float = 0.6       # px gaussian sigma to match footage softness
+    ss: int = 4               # supersampling factor
+    n_pts: int = 256
+
+
+WHITE = np.array([193, 193, 195], np.float32)  # #E6E6E6
+RED = np.array([56, 7, 233], np.float32)       # #E90738 (OpenCV stores BGR)
+BLACK = np.array([60, 60, 60], np.float32)        # #3C3C3C
+
+
+def _circle_pts(center: np.ndarray, r: float, n: int) -> np.ndarray:
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    # theta = 0 -> far side (-y), increasing clockwise seen from above
+    return np.stack([center[0] + r * np.sin(t), center[1] - r * np.cos(t)], 1)
+
+
+def _wedge_pts(center: np.ndarray, r: float, a0: float, a1: float, n: int) -> np.ndarray:
+    t = np.linspace(a0, a1, max(3, int(n * (a1 - a0) / (2 * np.pi)) + 2))
+    arc = np.stack([center[0] + r * np.sin(t), center[1] - r * np.cos(t)], 1)
+    return np.vstack([center[None], arc])
+
+
+def render_donut(frame: np.ndarray, occluder: np.ndarray, H: np.ndarray,
+                 center_m: np.ndarray, value: float, st: DonutStyle) -> None:
+    """Composite one donut into `frame` (in place). `occluder` is float HxW in [0,1]."""
+    h, w = frame.shape[:2]
+    value = float(np.clip(value, 0.0, 1.0))
+    R_out = st.outer_r + st.outline
+    r_in = st.outer_r - st.ring_w
+    r_in_out = max(0.0, r_in - st.outline)
+
+    # projected footprint -> ROI
+    big = to_image(H, _circle_pts(center_m, R_out, st.n_pts))
+    pad = 4
+    x0 = int(np.floor(big[:, 0].min())) - pad
+    y0 = int(np.floor(big[:, 1].min())) - pad
+    x1 = int(np.ceil(big[:, 0].max())) + pad
+    y1 = int(np.ceil(big[:, 1].max())) + pad
+    x0c, y0c, x1c, y1c = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    if x1c <= x0c or y1c <= y0c:
+        return
+    rw, rh = x1 - x0, y1 - y0
+    ss = st.ss
+
+    def poly_mask(pts_m: np.ndarray) -> np.ndarray:
+        p = (to_image(H, pts_m) - [x0, y0]) * ss
+        m = np.zeros((rh * ss, rw * ss), np.uint8)
+        cv2.fillPoly(m, [np.round(p * 16).astype(np.int32)], 255, cv2.LINE_AA, shift=4)
+        return m.astype(np.float32) / 255.0
+
+    def disk(r: float) -> np.ndarray:
+        if r <= 0:
+            return np.zeros((rh * ss, rw * ss), np.float32)
+        return poly_mask(_circle_pts(center_m, r, st.n_pts))
+
+    d_outline_out = disk(R_out)
+    d_outer = disk(st.outer_r)
+    d_inner = disk(r_in)
+    d_outline_in = disk(r_in_out)
+
+    a_outline = np.clip(d_outline_out - d_outline_in, 0, 1)   # whole black band
+    a_ring = np.clip(d_outer - d_inner, 0, 1)                  # white/red band
+    if value >= 0.999:
+        a_red = a_ring
+    elif value <= 0.001:
+        a_red = np.zeros_like(a_ring)
+    else:
+        a0 = np.deg2rad(st.start_deg)
+        wedge = poly_mask(_wedge_pts(center_m, R_out * 1.5, a0, a0 + 2 * np.pi * value, st.n_pts))
+        a_red = a_ring * wedge
+
+    # back to frame resolution (area filter = proper AA)
+    def down(a):
+        return cv2.resize(a, (rw, rh), interpolation=cv2.INTER_AREA)
+
+    a_outline, a_ring, a_red = down(a_outline), down(a_ring), down(a_red)
+    if st.soften > 0:
+        k = (0, 0)
+        # soften only the ring's silhouette against the court; the inner
+        # black/white/red boundaries stay crisp so colours remain exact
+        a_outline = cv2.GaussianBlur(a_outline, k, st.soften)
+
+    # colour layers: black -> white -> red
+    col = np.empty((rh, rw, 3), np.float32)
+    col[:] = BLACK
+    col = col * (1 - a_ring[..., None]) + WHITE * a_ring[..., None]
+    col = col * (1 - a_red[..., None]) + RED * a_red[..., None]
+    alpha = a_outline * st.opacity
+
+    # crop ROI to frame
+    sx, sy = x0c - x0, y0c - y0
+    ex, ey = sx + (x1c - x0c), sy + (y1c - y0c)
+    col, alpha = col[sy:ey, sx:ex], alpha[sy:ey, sx:ex]
+    bg = frame[y0c:y1c, x0c:x1c].astype(np.float32)
+
+    # lighting: follow local court luminance (player shadows darken the paint)
+    if st.shade > 0:
+        gray = cv2.cvtColor(bg.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+        # median filter removes thin painted court lines so they don't read as "light"
+        k = 7 if min(gray.shape) > 7 else 3
+        lum = cv2.medianBlur(gray, k).astype(np.float32)
+        lum = cv2.GaussianBlur(lum, (0, 0), 2.0)
+        ring_px = alpha > 0.5
+        ref = np.median(lum[ring_px]) if ring_px.sum() > 20 else np.median(lum)
+        # darken-only: shadows dim the paint, but surface colour changes don't brighten it
+        gain = np.clip(lum / max(ref, 1.0), 0.35, 1.0)
+        gain = 1 + st.shade * (gain - 1)
+        col = col * gain[..., None]
+
+    # occlusion by players (feet/legs stand "on top" of the painted ring)
+    occ = occluder[y0c:y1c, x0c:x1c]
+    alpha = alpha * (1 - occ)
+
+    out = bg * (1 - alpha[..., None]) + col * alpha[..., None]
+    frame[y0c:y1c, x0c:x1c] = np.clip(out, 0, 255).astype(np.uint8)
+
+
+def build_occluder(dets: list[Detection], shape, thresh: float, feather: float) -> np.ndarray:
+    occ = np.zeros(shape[:2], np.uint8)
+    for d in dets:
+        if d.score >= thresh:
+            occ |= d.mask.astype(np.uint8)
+    occ = cv2.dilate(occ, np.ones((3, 3), np.uint8), iterations=1).astype(np.float32)
+    if feather > 0:
+        occ = cv2.GaussianBlur(occ, (0, 0), feather)
+    return np.clip(occ, 0, 1)
+
+
+# ===========================================================================
+# Per-frame SAM 3 cache
+# ===========================================================================
+
+
+def reencode_h264(src: str, dst: str) -> bool:
+    """OpenCV's 'mp4v' codec isn't playable in browsers; re-encode to H.264 (needs ffmpeg)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", src,
+           "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",          # H.264 yuv420p needs even sizes
+           "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", dst]
+    return subprocess.run(cmd).returncode == 0
+
+
+def video_fingerprint(path: str, chunk: int = 4 << 20) -> str:
+    """Fast identity check: file size + SHA-1 of the first and last 4 MB."""
+    size = os.path.getsize(path)
+    h = hashlib.sha1(str(size).encode())
+    with open(path, "rb") as f:
+        h.update(f.read(chunk))
+        if size > chunk:
+            f.seek(max(chunk, size - chunk))
+            h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+class SegCache:
+    """
+    Stores raw SAM 3 detections (all masks + scores, before any player
+    selection or thresholds) as one small compressed file per frame:
+
+        <video name>.sam3cache/<prompt>/meta.json
+        <video name>.sam3cache/<prompt>/frame_000123.npz
+
+    Masks are cropped to their bounding box and bit-packed, so a frame with a
+    few players takes only a few KB. Frames are keyed by absolute frame index,
+    so --start/--max-frames runs and interrupted runs reuse whatever exists.
+    If the video file changes, the cache for it is rebuilt automatically.
     """
 
-    def __init__(self, H0, gray0, exclude0, static_boxes=(), min_inliers=40,
-                 refresh_below=150, max_corners=800):
-        self.static_boxes = static_boxes
-        self.min_inliers = min_inliers
-        self.refresh_below = refresh_below
-        self.max_corners = max_corners
-        self.orb = cv2.ORB_create(3000)
-        self.bf = cv2.BFMatcher(cv2.NORM_HAMMING)
-        self.H_ref = H0.copy()
-        self.ref_kp, self.ref_des = self.orb.detectAndCompute(gray0, self._feat_mask(exclude0))
-        self.lost = False
-        self._new_keyframe(H0, gray0, exclude0)
+    VERSION = 1
 
-    def _feat_mask(self, exclude: np.ndarray) -> np.ndarray:
-        m = np.where(exclude, 0, 255).astype(np.uint8)
-        for x, y, w, h in self.static_boxes:          # score bugs / logos
-            m[y:y + h, x:x + w] = 0
-        return m
+    def __init__(self, video_path: str, prompt: str, frame_shape, root: str | None = None,
+                 refresh: bool = False):
+        slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-") or "prompt"
+        root = root or os.path.splitext(video_path)[0] + ".sam3cache"
+        self.dir = os.path.join(root, slug)
+        self.shape = tuple(frame_shape[:2])
+        meta = {"version": self.VERSION, "video": os.path.basename(video_path),
+                "fingerprint": video_fingerprint(video_path), "prompt": prompt,
+                "height": self.shape[0], "width": self.shape[1]}
+        meta_path = os.path.join(self.dir, "meta.json")
 
-    def _new_keyframe(self, H, gray, exclude):
-        pts = cv2.goodFeaturesToTrack(gray, self.max_corners, 0.01, 8, mask=self._feat_mask(exclude))
-        pts = np.zeros((0, 2), np.float32) if pts is None else pts.reshape(-1, 2)
-        self.key_H, self.key_pts, self.cur_pts, self.prev_gray = H, pts, pts.copy(), gray
+        stale = False
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path) as f:
+                    old = json.load(f)
+                stale = any(old.get(k) != meta[k] for k in ("version", "fingerprint", "height", "width"))
+            except (OSError, ValueError):
+                stale = True
+        if (refresh or stale) and os.path.isdir(self.dir):
+            shutil.rmtree(self.dir)
+        os.makedirs(self.dir, exist_ok=True)
+        with open(meta_path, "w") as f:
+            json.dump(meta, f, indent=2)
 
-    def update(self, gray: np.ndarray, exclude: np.ndarray) -> np.ndarray | None:
-        if self.lost or len(self.cur_pts) < self.min_inliers:
-            return self._relocalize(gray, exclude)
-        lk = dict(winSize=(21, 21), maxLevel=4,
-                  criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
-        p1, st1, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, self.cur_pts.reshape(-1, 1, 2), None, **lk)
-        p0b, st2, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev_gray, p1, None, **lk)
-        p1, p0b = p1.reshape(-1, 2), p0b.reshape(-1, 2)
-        h, w = gray.shape
-        ok = (st1.ravel() == 1) & (st2.ravel() == 1)
-        ok &= np.linalg.norm(p0b - self.cur_pts, axis=1) < 1.0          # forward-backward check
-        ok &= (p1[:, 0] >= 0) & (p1[:, 0] < w - 1) & (p1[:, 1] >= 0) & (p1[:, 1] < h - 1)
-        xi, yi = np.clip(p1[:, 0].astype(int), 0, w - 1), np.clip(p1[:, 1].astype(int), 0, h - 1)
-        ok &= ~exclude[yi, xi]                                           # point now under a player
-        key, cur = self.key_pts[ok], p1[ok]
-        if len(key) < self.min_inliers:
-            self.lost = True
-            return self._relocalize(gray, exclude)
-        G, inl = cv2.findHomography(key, cur, cv2.RANSAC, 2.0)
-        if G is None or inl.sum() < self.min_inliers:
-            self.lost = True
-            return self._relocalize(gray, exclude)
-        inl = inl.ravel().astype(bool)
-        H = G @ self.key_H
-        H /= H[2, 2]
-        self.key_pts, self.cur_pts, self.prev_gray = key[inl], cur[inl], gray
-        if inl.sum() < self.refresh_below:
-            self._new_keyframe(H, gray, exclude)
-        return H
+    def _path(self, idx: int) -> str:
+        return os.path.join(self.dir, f"frame_{idx:06d}.npz")
 
-    def _relocalize(self, gray, exclude) -> np.ndarray | None:
-        self.lost = True
-        if self.ref_des is None:
+    def count(self) -> int:
+        return sum(1 for n in os.listdir(self.dir) if n.startswith("frame_") and n.endswith(".npz"))
+
+    def load(self, idx: int) -> list[Detection] | None:
+        p = self._path(idx)
+        if not os.path.exists(p):
             return None
-        kp, des = self.orb.detectAndCompute(gray, self._feat_mask(exclude))
-        if des is None or len(kp) < self.min_inliers:
-            return None
-        good = [m for m, n in (p for p in self.bf.knnMatch(self.ref_des, des, k=2) if len(p) == 2)
-                if m.distance < 0.75 * n.distance]
-        if len(good) < self.min_inliers:
-            return None
-        src = np.float32([self.ref_kp[m.queryIdx].pt for m in good])
-        dst = np.float32([kp[m.trainIdx].pt for m in good])
-        G, inl = cv2.findHomography(src, dst, cv2.RANSAC, 3.0)
-        if G is None or inl.sum() < self.min_inliers:
-            return None
-        H = G @ self.H_ref
-        H /= H[2, 2]
-        self.lost = False
-        self._new_keyframe(H, gray, exclude)
-        return H
+        try:
+            z = np.load(p)
+            scores, boxes, bits, offs = z["scores"], z["boxes"], z["bits"], z["offsets"]
+        except Exception:
+            return None                      # unreadable -> recompute this frame
+        dets = []
+        for i in range(len(scores)):
+            y0, x0, y1, x1 = (int(v) for v in boxes[i])
+            n = (y1 - y0) * (x1 - x0)
+            crop = np.unpackbits(bits[offs[i]:offs[i + 1]], count=n).reshape(y1 - y0, x1 - x0)
+            mask = np.zeros(self.shape, bool)
+            mask[y0:y1, x0:x1] = crop.astype(bool)
+            dets.append(Detection(mask=mask, score=float(scores[i])))
+        return dets
+
+    def save(self, idx: int, dets: list[Detection]) -> None:
+        scores, boxes, chunks, offs = [], [], [], [0]
+        for d in dets:
+            ys, xs = np.nonzero(d.mask)
+            if len(ys) == 0:
+                continue
+            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+            packed = np.packbits(d.mask[y0:y1, x0:x1].ravel())
+            scores.append(d.score)
+            boxes.append((y0, x0, y1, x1))
+            chunks.append(packed)
+            offs.append(offs[-1] + len(packed))
+        tmp = self._path(idx) + ".tmp.npz"
+        np.savez_compressed(
+            tmp,
+            scores=np.float32(scores),
+            boxes=np.int32(boxes).reshape(-1, 4),
+            bits=np.concatenate(chunks) if chunks else np.zeros(0, np.uint8),
+            offsets=np.int64(offs),
+        )
+        os.replace(tmp, self._path(idx))    # atomic: an interrupted run never leaves a broken file
 
 
 # ===========================================================================
-# SAM 3 video tracking + cache
+# Progress display
 # ===========================================================================
+
+
+class FrameProgress:
+    """
+    tqdm bar over frames. A background thread refreshes it every 0.2 s, so the
+    current stage ("SAM 3 ...") and its running time stay live even while the
+    main thread is blocked inside a SAM 3 call.
+    """
+
+    def __init__(self, total: int | None):
+        self.bar = tqdm(total=total, unit="frame", dynamic_ncols=True,
+                        desc="Processing", smoothing=0.1)
+        self.lock = threading.Lock()
+        self.stage = "starting"
+        self.stage_t0 = time.perf_counter()
+        self.sam_avg = None        # EMA of SAM 3 seconds per frame
+        self.players = "-"
+        self.n_cached = 0          # frames read from the cache
+        self.n_sam = 0             # frames run through SAM 3
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def set_stage(self, stage: str):
+        with self.lock:
+            self.stage = stage
+            self.stage_t0 = time.perf_counter()
+
+    def record_seg(self, n_players: int, sam_seconds: float | None):
+        """sam_seconds=None means the detections came from the cache."""
+        with self.lock:
+            if sam_seconds is None:
+                self.n_cached += 1
+            else:
+                self.n_sam += 1
+                self.sam_avg = (sam_seconds if self.sam_avg is None
+                                else 0.8 * self.sam_avg + 0.2 * sam_seconds)
+            self.players = str(n_players)
+
+    def step(self):
+        with self.lock:
+            self.bar.update(1)
+            self._refresh_locked()
+
+    def write(self, msg: str):
+        with self.lock:
+            self.bar.write(msg)
+
+    def _refresh_locked(self):
+        running = time.perf_counter() - self.stage_t0
+        sam = "-" if self.sam_avg is None else f"{self.sam_avg:.2f}s/frame"
+        self.bar.set_description(f"{self.stage} {running:4.1f}s", refresh=False)
+        self.bar.set_postfix_str(f"cached {self.n_cached}, SAM 3 {self.n_sam} ({sam}), "
+                                 f"players {self.players}", refresh=False)
+        self.bar.refresh()
+
+    def _run(self):
+        while not self._stop.wait(0.2):
+            with self.lock:
+                self._refresh_locked()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        with self.lock:
+            self.stage = "done"
+            self._refresh_locked()
+            self.bar.close()
+
+
+# ===========================================================================
+# Target selection & following
+# ===========================================================================
+
+
 @dataclass
 class TrackedDet:
     obj_id: int
@@ -278,185 +742,6 @@ class TrackedDet:
     score: float
 
 
-class TrackCache:
-    """
-    Per-clip cache of SAM 3 video results: object IDs, scores and masks for
-    every frame (masks cropped to their box and bit-packed). The clip is
-    reused only if it was tracked to the end (tracking can't resume midway).
-    """
-
-    VERSION = 1
-
-    def __init__(self, video_path, prompt, start, n_frames, frame_shape, root=None, refresh=False):
-        slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-") or "prompt"
-        root = root or os.path.splitext(video_path)[0] + ".sam3track"
-        self.dir = os.path.join(root, f"{slug}_f{start}-{start + n_frames - 1}")
-        self.shape = tuple(frame_shape[:2])
-        self.meta = {"version": self.VERSION, "video": os.path.basename(video_path),
-                     "fingerprint": video_fingerprint(video_path), "prompt": prompt,
-                     "start": start, "n_frames": n_frames,
-                     "height": self.shape[0], "width": self.shape[1], "complete": False}
-        meta_path = os.path.join(self.dir, "meta.json")
-        old = None
-        if os.path.exists(meta_path):
-            try:
-                with open(meta_path) as f:
-                    old = json.load(f)
-            except (OSError, ValueError):
-                old = None
-        keys = ("version", "fingerprint", "start", "n_frames", "height", "width")
-        if old and not refresh and all(old.get(k) == self.meta[k] for k in keys):
-            self.meta["complete"] = bool(old.get("complete"))
-        elif os.path.isdir(self.dir):
-            shutil.rmtree(self.dir)
-        os.makedirs(self.dir, exist_ok=True)
-        self._write_meta()
-
-    @property
-    def complete(self) -> bool:
-        return self.meta["complete"]
-
-    def _write_meta(self):
-        with open(os.path.join(self.dir, "meta.json"), "w") as f:
-            json.dump(self.meta, f, indent=2)
-
-    def mark_complete(self):
-        self.meta["complete"] = True
-        self._write_meta()
-
-    def _path(self, idx):
-        return os.path.join(self.dir, f"frame_{idx:06d}.npz")
-
-    def save(self, idx: int, ids, scores, masks) -> None:
-        keep_ids, keep_sc, boxes, chunks, offs = [], [], [], [], [0]
-        for oid, sc, m in zip(ids, scores, masks):
-            m = np.asarray(m).astype(bool)
-            if m.ndim == 3:
-                m = m[0]
-            if m.shape != self.shape:
-                m = cv2.resize(m.astype(np.uint8), self.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
-            ys, xs = np.nonzero(m)
-            if len(ys) == 0:
-                continue
-            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
-            packed = np.packbits(m[y0:y1, x0:x1].ravel())
-            keep_ids.append(int(oid))
-            keep_sc.append(float(sc))
-            boxes.append((y0, x0, y1, x1))
-            chunks.append(packed)
-            offs.append(offs[-1] + len(packed))
-        tmp = self._path(idx) + ".tmp.npz"
-        np.savez_compressed(tmp, ids=np.int64(keep_ids), scores=np.float32(keep_sc),
-                            boxes=np.int32(boxes).reshape(-1, 4),
-                            bits=np.concatenate(chunks) if chunks else np.zeros(0, np.uint8),
-                            offsets=np.int64(offs))
-        os.replace(tmp, self._path(idx))
-
-    def load(self, idx: int) -> list[TrackedDet]:
-        p = self._path(idx)
-        if not os.path.exists(p):
-            return []
-        z = np.load(p)
-        out = []
-        for i in range(len(z["ids"])):
-            y0, x0, y1, x1 = (int(v) for v in z["boxes"][i])
-            n = (y1 - y0) * (x1 - x0)
-            crop = np.unpackbits(z["bits"][z["offsets"][i]:z["offsets"][i + 1]], count=n)
-            mask = np.zeros(self.shape, bool)
-            mask[y0:y1, x0:x1] = crop.reshape(y1 - y0, x1 - x0).astype(bool)
-            out.append(TrackedDet(int(z["ids"][i]), mask, float(z["scores"][i])))
-        return out
-
-
-class Spinner:
-    """Live elapsed-time line for a blocking step."""
-
-    def __init__(self, text):
-        self.text, self._stop = text, threading.Event()
-        self._t = threading.Thread(target=self._run, daemon=True)
-
-    def _run(self):
-        i, frames = 0, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-        while not self._stop.wait(0.1):
-            sys.stderr.write(f"\r{frames[i % 10]} {self.text} ({time.perf_counter() - self.t0:5.1f}s)")
-            sys.stderr.flush()
-            i += 1
-
-    def __enter__(self):
-        self.t0 = time.perf_counter()
-        self._t.start()
-        return self
-
-    def __exit__(self, exc, *_):
-        self._stop.set()
-        self._t.join()
-        sys.stderr.write(f"\r{'✔' if exc is None else '✘'} {self.text} "
-                         f"({time.perf_counter() - self.t0:5.1f}s)\n")
-
-
-def extract_clip(video_path, start, n, out_dir) -> None:
-    """Write frames [start, start+n) as 00000.jpg ... (SAM 3 reads JPEG folders)."""
-    os.makedirs(out_dir, exist_ok=True)
-    cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-    for i in tqdm(range(n), desc="Extracting clip frames", unit="frame", dynamic_ncols=True):
-        ok, fr = cap.read()
-        if not ok:
-            break
-        cv2.imwrite(os.path.join(out_dir, f"{i:05d}.jpg"), fr, [cv2.IMWRITE_JPEG_QUALITY, 95])
-    cap.release()
-
-
-def run_sam3_tracking(args, cache: TrackCache, start: int, n: int, whole_video: bool) -> None:
-    from sam3.model_builder import build_sam3_video_predictor
-
-    clip_dir = None
-    if whole_video:
-        resource = args.input
-    else:
-        clip_dir = os.path.join(cache.dir, "_frames")
-        extract_clip(args.input, start, n, clip_dir)
-        resource = clip_dir
-
-    with Spinner("Loading SAM 3 video model (first run downloads the checkpoint)"):
-        predictor = build_sam3_video_predictor()
-    try:
-        with Spinner(f"Loading {n} frames into SAM 3"):
-            sid = predictor.handle_request(dict(
-                type="start_session", resource_path=resource,
-                offload_video_to_cpu=not args.no_offload))["session_id"]
-        with Spinner(f"Detecting '{args.prompt}' on clip frame {args.prompt_frame}"):
-            resp = predictor.handle_request(dict(
-                type="add_prompt", session_id=sid, frame_index=args.prompt_frame,
-                text=args.prompt, output_prob_thresh=args.track_thresh))
-        n0 = len(resp["outputs"]["out_obj_ids"])
-        print(f"SAM 3 found {n0} '{args.prompt}' instances on the prompt frame.")
-
-        seen = set()
-        bar = tqdm(total=n, desc="SAM 3 tracking", unit="frame", dynamic_ncols=True)
-        direction = "forward" if args.prompt_frame == 0 else "both"
-        for r in predictor.handle_stream_request(dict(
-                type="propagate_in_video", session_id=sid, propagation_direction=direction,
-                start_frame_index=args.prompt_frame, output_prob_thresh=args.track_thresh)):
-            fi, o = r["frame_index"], r["outputs"]
-            cache.save(start + fi, o["out_obj_ids"], o["out_probs"], o["out_binary_masks"])
-            if fi not in seen:
-                seen.add(fi)
-                bar.update(1)
-                bar.set_postfix_str(f"objects {len(o['out_obj_ids'])}")
-        bar.close()
-        predictor.handle_request(dict(type="close_session", session_id=sid))
-    finally:
-        if hasattr(predictor, "shutdown"):
-            predictor.shutdown()
-        if clip_dir:
-            shutil.rmtree(clip_dir, ignore_errors=True)
-    cache.mark_complete()
-
-
-# ===========================================================================
-# Target selection
-# ===========================================================================
 def id_color(oid: int) -> tuple[int, int, int]:
     rng = np.random.default_rng(oid * 7919 + 13)
     hsv = np.uint8([[[rng.integers(0, 180), 200, 255]]])
@@ -548,12 +833,54 @@ class TargetFollower:
         return best
 
 
+# ===========================================================================
+# Values
+# ===========================================================================
+
+
 def load_values_csv(path):
     rows = {}
     with open(path, newline="") as f:
         for r in csv.DictReader(f):
             rows[int(r["frame"])] = (float(r["p1"]), float(r["p2"]))
     return rows
+
+
+def load_targets_csv(path: str) -> list[tuple[int, tuple[int | None, int | None]]]:
+    """
+    CSV with columns frame,id1,id2. Each row sets the two target IDs from that
+    frame (absolute video frame number) until the next row. An empty cell,
+    '-' or 'none' means no ring in that slot.
+    """
+    def cell(v):
+        v = (v or "").strip().lower()
+        return None if v in ("", "-", "none", "null") else int(float(v))
+
+    rows = []
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        need = {"frame", "id1", "id2"}
+        if not reader.fieldnames or not need <= {c.strip() for c in reader.fieldnames}:
+            sys.exit(f"{path}: needs the columns frame,id1,id2 (found {reader.fieldnames})")
+        for r in reader:
+            r = {k.strip(): v for k, v in r.items() if k}
+            if not (r.get("frame") or "").strip():
+                continue
+            rows.append((int(float(r["frame"])), (cell(r["id1"]), cell(r["id2"]))))
+    if not rows:
+        sys.exit(f"{path}: no rows")
+    rows.sort(key=lambda x: x[0])
+    return rows
+
+
+def targets_at(idx: int, rows, default):
+    """IDs of the last row at or before frame idx (default before the first row)."""
+    cur = default
+    for frame, ids in rows:
+        if frame > idx:
+            break
+        cur = ids
+    return cur
 
 
 def values_at(idx, table, default):
@@ -570,52 +897,259 @@ def values_at(idx, table, default):
     return tuple(np.array(table[k0]) + t * (np.array(table[k1]) - np.array(table[k0])))
 
 
+try:
+    from scipy.optimize import linear_sum_assignment
+except ImportError:  # greedy fallback
+    linear_sum_assignment = None
+
+
+# ===========================================================================
+# Player identity tracker
+# ===========================================================================
+DS = 4  # mask downsampling for overlap computation
+
+
+def torso_hist(frame_hsv: np.ndarray, mask: np.ndarray) -> np.ndarray | None:
+    """Hue/saturation histogram of the torso (jersey colour)."""
+    ys = np.nonzero(mask.any(1))[0]
+    if len(ys) == 0:
+        return None
+    top, bot = ys.min(), ys.max()
+    band = np.zeros_like(mask)
+    y0, y1 = int(top + 0.2 * (bot - top)), int(top + 0.55 * (bot - top)) + 1
+    band[y0:y1] = mask[y0:y1]
+    if band.sum() < 20:
+        band = mask
+    h = cv2.calcHist([frame_hsv], [0, 1], band.astype(np.uint8), [16, 8], [0, 180, 0, 256])
+    return cv2.normalize(h, h, 1, 0, cv2.NORM_L1).flatten()
+
+
+@dataclass
+class PlayerObs:
+    det_idx: int
+    mask: np.ndarray
+    small: np.ndarray        # downsampled mask
+    pos: np.ndarray          # court metres
+    hist: np.ndarray | None
+
+
+@dataclass
+class Track:
+    tid: int
+    pos: np.ndarray
+    small: np.ndarray
+    hist: np.ndarray | None
+    vel: np.ndarray = field(default_factory=lambda: np.zeros(2))
+    missing: int = 0
+
+
+def small_iou(a: np.ndarray, b: np.ndarray) -> float:
+    inter = np.logical_and(a, b).sum()
+    if inter == 0:
+        return 0.0
+    return float(inter / np.logical_or(a, b).sum())
+
+
+def assign(cost: np.ndarray) -> list[tuple[int, int]]:
+    if cost.size == 0:
+        return []
+    if linear_sum_assignment is not None:
+        r, c = linear_sum_assignment(cost)
+        return list(zip(r.tolist(), c.tolist()))
+    pairs, used_r, used_c = [], set(), set()
+    for flat in np.argsort(cost, axis=None):
+        i, j = divmod(int(flat), cost.shape[1])
+        if i not in used_r and j not in used_c:
+            pairs.append((i, j))
+            used_r.add(i)
+            used_c.add(j)
+    return pairs
+
+
+class PlayerIDTracker:
+    """
+    Frame-to-frame identity assignment.
+
+    Cost of matching a track to a detection combines:
+      * mask overlap with the track's last mask (only if seen last frame)
+      * court distance to the track's predicted position (gated)
+      * jersey colour distance (Bhattacharyya)
+    Unmatched detections start new IDs. Unmatched tracks are kept (coasting
+    on their velocity) for up to max_age frames, so a briefly hidden player
+    keeps their ID.
+    """
+
+    BIG = 1e6
+
+    def __init__(self, gate_m=1.5, max_age=50):
+        self.gate_m, self.max_age = gate_m, max_age
+        self.tracks: list[Track] = []
+        self.next_id = 1
+
+    def _cost(self, t: Track, o: PlayerObs) -> float:
+        pred = t.pos + t.vel * (t.missing + 1)
+        gate = min(self.gate_m + 0.3 * t.missing, 4.0)
+        d = float(np.linalg.norm(o.pos - pred))
+        if d > gate:
+            return self.BIG
+        app = 0.5 if (t.hist is None or o.hist is None) else \
+            float(cv2.compareHist(t.hist.astype(np.float32), o.hist.astype(np.float32),
+                                  cv2.HISTCMP_BHATTACHARYYA))
+        if t.missing == 0:
+            return 0.45 * (1 - small_iou(t.small, o.small)) + 0.30 * d / gate + 0.25 * app
+        return 0.60 * d / gate + 0.40 * app
+
+    def step(self, obs: list[PlayerObs]) -> dict[int, int]:
+        """Returns {det_idx: track id}."""
+        cost = np.array([[self._cost(t, o) for o in obs] for t in self.tracks]).reshape(len(self.tracks), len(obs))
+        matched_t, matched_o, out = set(), set(), {}
+        for ti, oi in assign(cost):
+            if cost[ti, oi] >= self.BIG / 2 or cost[ti, oi] > 0.75:
+                continue
+            t, o = self.tracks[ti], obs[oi]
+            step = (o.pos - t.pos) / (t.missing + 1)
+            t.vel = 0.6 * t.vel + 0.4 * step
+            t.pos, t.small, t.missing = o.pos, o.small, 0
+            if o.hist is not None:
+                t.hist = o.hist if t.hist is None else 0.8 * t.hist + 0.2 * o.hist
+            matched_t.add(ti)
+            matched_o.add(oi)
+            out[o.det_idx] = t.tid
+        for ti, t in enumerate(self.tracks):
+            if ti not in matched_t:
+                t.missing += 1
+                t.vel *= 0.8
+        self.tracks = [t for t in self.tracks if t.missing <= self.max_age]
+        for oi, o in enumerate(obs):
+            if oi not in matched_o:
+                t = Track(self.next_id, o.pos, o.small, o.hist)
+                self.next_id += 1
+                self.tracks.append(t)
+                out[o.det_idx] = t.tid
+        return out
+
+
+def mask_nms(dets, iou_thresh=0.7):
+    """Drop duplicate masks of the same person (keep the higher score)."""
+    order = sorted(range(len(dets)), key=lambda i: -dets[i].score)
+    smalls = {i: dets[i].mask[::DS, ::DS] for i in order}
+    keep = []
+    for i in order:
+        if all(small_iou(smalls[i], smalls[k]) < iou_thresh for k in keep):
+            keep.append(i)
+    return sorted(keep)
+
+
+def player_observations(frame, dets, H_inv, court, args) -> list[PlayerObs]:
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    L, W, m = court["L"], court["W"], args.court_margin
+    obs = []
+    for i in mask_nms(dets):
+        d = dets[i]
+        if d.score < args.det_thresh:
+            continue
+        gp = ground_point(d.mask)
+        if gp is None:
+            continue
+        pos = to_court(H_inv, gp).astype(np.float64)
+        if not (-m <= pos[0] <= L + m and -m <= pos[1] <= W + m):
+            continue                      # bench / crowd
+        obs.append(PlayerObs(i, d.mask, d.mask[::DS, ::DS], pos, torso_hist(hsv, d.mask)))
+    return obs
+
+
 # ===========================================================================
 # Main
 # ===========================================================================
+def split_people(player_dets, ref_dets, ref_thresh, iou_thresh=0.5):
+    """
+    Resolve people found by both prompts. When a "player" mask and a
+    "referee" mask cover the same person, the higher-scoring label wins.
+    Returns (players, referees).
+    """
+    refs = [r for r in ref_dets if r.score >= ref_thresh]
+    if not refs:
+        return list(player_dets), []
+    ps = [d.mask[::DS, ::DS] for d in player_dets]
+    rs = [r.mask[::DS, ::DS] for r in refs]
+    drop_p, drop_r = set(), set()
+    for i, pm in enumerate(ps):
+        for j, rm in enumerate(rs):
+            if small_iou(pm, rm) > iou_thresh:
+                if refs[j].score >= player_dets[i].score:
+                    drop_p.add(i)
+                else:
+                    drop_r.add(j)
+    return ([d for i, d in enumerate(player_dets) if i not in drop_p],
+            [r for j, r in enumerate(refs) if j not in drop_r])
+
+
+def draw_referees(vis: np.ndarray, refs) -> np.ndarray:
+    """Grey overlay + 'REF' label (referees never get player IDs)."""
+    if not refs:
+        return vis
+    overlay = vis.copy()
+    for r in refs:
+        overlay[r.mask] = (160, 160, 160)
+    vis = cv2.addWeighted(overlay, 0.45, vis, 0.55, 0)
+    for r in refs:
+        cnts, _ = cv2.findContours(r.mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(vis, cnts, -1, (40, 40, 40), 2, cv2.LINE_AA)
+        ys, xs = np.nonzero(r.mask)
+        org = (int(np.median(xs)) - 22, max(25, int(ys.min()) - 10))
+        cv2.putText(vis, "REF", org, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 4, cv2.LINE_AA)
+        cv2.putText(vis, "REF", org, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2, cv2.LINE_AA)
+    return vis
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input")
     ap.add_argument("output")
-    # what to draw
-    ap.add_argument("--targets", type=int, nargs=2, metavar=("ID1", "ID2"),
-                    help="SAM 3 object IDs of the two players (see the *_ids.jpg preview)")
+    ap.add_argument("--targets", type=int, nargs=2, metavar=("ID1", "ID2"))
+    ap.add_argument("--targets-csv",
+                    help="CSV with columns frame,id1,id2: which two IDs get rings from each frame on "
+                         "(empty cell = no ring). --targets, if given, applies before the first row")
     ap.add_argument("--pick", action="store_true", help="click the two players instead of giving --targets")
-    ap.add_argument("--select-frame", type=int, default=0,
-                    help="clip frame shown in the ID preview / picker (default: first)")
+    ap.add_argument("--select-frame", type=int, default=0, help="clip frame for the ID preview / picker")
     ap.add_argument("--values", type=float, nargs=2, default=[0.25, 0.25], metavar=("V1", "V2"))
     ap.add_argument("--values-csv", help="CSV with columns frame,p1,p2")
-    # court
-    ap.add_argument("--court", help="4 pixel points 'x,y;x,y;x,y;x,y' for --court-preset, "
-                    "or 4+ 'u,v=X,Y' pairs (pixels=metres)")
-    ap.add_argument("--court-preset", default="left-half",
-                    help="full | left-half | right-half | left-paint | right-paint")
+    ap.add_argument("--court")
+    ap.add_argument("--court-preset", default="left-half")
     ap.add_argument("--rules", choices=list(COURTS), default="fiba")
-    ap.add_argument("--ignore-box", action="append", default=[], metavar="x,y,w,h",
-                    help="screen region to ignore for camera tracking (score bug, logo); repeatable")
-    # SAM 3
+    ap.add_argument("--court-margin", type=float, default=1.0,
+                    help="m outside the court lines still counted as on court")
     ap.add_argument("--prompt", default="basketball player")
-    ap.add_argument("--prompt-frame", type=int, default=0, help="clip frame where the text prompt is applied")
-    ap.add_argument("--track-thresh", type=float, default=0.5, help="SAM 3 output probability threshold")
-    ap.add_argument("--no-offload", action="store_true",
-                    help="keep video frames on the GPU (faster, needs much more GPU memory)")
+    ap.add_argument("--det-thresh", type=float, default=0.4, help="min SAM 3 score to count as a player")
+    ap.add_argument("--referee-prompt", default="referee",
+                    help="SAM 3 prompt for referees (they occlude the rings but never get player IDs)")
+    ap.add_argument("--referee-thresh", type=float, default=0.4, help="min SAM 3 score to count as a referee")
+    ap.add_argument("--no-referees", action="store_true", help="don't segment referees")
+    ap.add_argument("--occluder-thresh", type=float, default=0.3)
+    ap.add_argument("--max-age", type=int, default=50,
+                    help="frames a hidden player keeps their ID (default 50 = 2 s at 25 fps)")
+    ap.add_argument("--gate", type=float, default=1.5, help="max movement (m) between frames for an ID match")
+    ap.add_argument("--bf16-weights", action="store_true", help="half-precision SAM 3 weights (~1.7 GB)")
+    ap.add_argument("--device", default="cuda")
     ap.add_argument("--cache-dir")
     ap.add_argument("--refresh-cache", action="store_true")
-    ap.add_argument("--start", type=int, default=0, help="first frame of the clip")
-    ap.add_argument("--max-frames", type=int, default=0, help="clip length (0 = to the end)")
-    # ring look & behaviour
-    ap.add_argument("--radius", type=float, default=0.9, help="ring outer radius (m)")
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--max-frames", type=int, default=0)
+    ap.add_argument("--radius", type=float, default=0.9)
     ap.add_argument("--ring-width", type=float, default=0.28)
     ap.add_argument("--outline", type=float, default=0.045)
-    ap.add_argument("--start-deg", type=float, default=90.0, help="red arc start, clockwise from 12 o'clock")
-    ap.add_argument("--opacity", type=float, default=0.92)
-    ap.add_argument("--shade", type=float, default=0.85)
-    ap.add_argument("--occluder-thresh", type=float, default=0.3)
+    ap.add_argument("--start-deg", type=float, default=90.0)
+    ap.add_argument("--opacity", type=float, default=1.0, help="ring opacity (1 = solid)")
+    ap.add_argument("--shade", type=float, default=0.0,
+                    help="0 = exact colours (default); up to 1 = darken the ring under shadows")
     ap.add_argument("--smooth", type=float, default=0.55)
-    ap.add_argument("--hold", type=int, default=8, help="frames to keep a ring when its player is lost")
-    ap.add_argument("--reacquire-m", type=float, default=1.5,
-                    help="max distance (m) for re-identifying a lost target under a new ID")
-    ap.add_argument("--debug", action="store_true", help="draw all IDs and the tracked court lines")
+    ap.add_argument("--hold", type=int, default=8)
+    ap.add_argument("--reacquire-m", type=float, default=1.5)
+    ap.add_argument("--debug", action="store_true", help="draw all IDs and the court lines")
+    ap.add_argument("--donuts-only", action="store_true",
+                    help="output only the donuts on a white background (no game footage, no occlusion)")
+    ap.add_argument("--no-reencode", action="store_true",
+                    help="keep OpenCV's raw mp4v output (not playable in Chrome); default re-encodes to H.264 with ffmpeg")
     args = ap.parse_args()
 
     court = COURTS[args.rules]
@@ -625,124 +1159,181 @@ def main():
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     start = args.start
-    n = (total - start) if total > 0 else 0
+    n = total - start if total > 0 else 0
     if args.max_frames:
         n = min(n, args.max_frames) if n > 0 else args.max_frames
     if n <= 0:
         sys.exit("Empty clip: check --start / --max-frames.")
-    whole_video = start == 0 and n == total
-
     cap.set(cv2.CAP_PROP_POS_FRAMES, start)
     ok, first = cap.read()
     if not ok:
         sys.exit("Cannot read the first frame of the clip.")
     h, w = first.shape[:2]
 
-    # ---- 1. SAM 3 tracking (cached) -------------------------------------------
-    cache = TrackCache(args.input, args.prompt, start, n, first.shape, args.cache_dir, args.refresh_cache)
-    print(f"SAM 3 cache: {cache.dir}")
-    if cache.complete:
-        print("Using cached SAM 3 tracking (SAM 3 is not run).")
-    else:
-        run_sam3_tracking(args, cache, start, n, whole_video)
+    # ---- 1. calibration (fixed camera) --------------------------------------
+    H, _ = calibrate(first, args, court)
+    H_inv = np.linalg.inv(H)
 
-    # ---- 2. Target selection ---------------------------------------------------
-    sel = start + args.select_frame
-    cap.set(cv2.CAP_PROP_POS_FRAMES, sel)
-    ok, sel_frame = cap.read()
-    sel_dets = cache.load(sel)
-    if args.pick:
-        targets = pick_targets(sel_frame, sel_dets)
+    # ---- 2. SAM 3, frame by frame (cached) -----------------------------------
+    caches = {args.prompt: SegCache(args.input, args.prompt, first.shape, root=args.cache_dir,
+                                    refresh=args.refresh_cache)}
+    if not args.no_referees:
+        caches[args.referee_prompt] = SegCache(args.input, args.referee_prompt, first.shape,
+                                               root=args.cache_dir, refresh=args.refresh_cache)
+    cache = caches[args.prompt]
+    ref_cache = caches.get(args.referee_prompt) if not args.no_referees else None
+    missing = {start + i: [p for p, c in caches.items() if not os.path.exists(c._path(start + i))]
+               for i in range(n)}
+    missing = {k: v for k, v in missing.items() if v}
+    todo = sorted(missing)
+    for p, c in caches.items():
+        done = sum(os.path.exists(c._path(start + i)) for i in range(n))
+        print(f"SAM 3 cache '{p}': {c.dir} ({done}/{n} clip frames already done)")
+    if todo:
+        segmenter = None
+        progress = FrameProgress(len(todo))
+        todo_set = set(todo)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        for i in range(n):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if start + i not in todo_set:
+                continue
+            if segmenter is None:
+                progress.set_stage("Loading SAM 3")
+                segmenter = Sam3PersonSegmenter(prompt=args.prompt, device=args.device,
+                                                bf16_weights=args.bf16_weights)
+            progress.set_stage("SAM 3 warm-up" if progress.n_sam == 0 else "SAM 3")
+            t0 = time.perf_counter()
+            results = segmenter.segment(frame, missing[start + i])
+            for prompt, dets in results.items():
+                caches[prompt].save(start + i, dets)
+            progress.record_seg(sum(d.score >= args.det_thresh for d in results.get(args.prompt, [])),
+                                time.perf_counter() - t0)
+            progress.step()
+        progress.close()
+        del segmenter
+
+    def load_people(idx):
+        """(players, referees) for an absolute frame index, duplicates resolved."""
+        players = cache.load(idx) or []
+        refs = (ref_cache.load(idx) or []) if ref_cache else []
+        return split_people(players, refs, args.referee_thresh)
+
+    # ---- 3. identity tracking over the clip --------------------------------
+    tracker = PlayerIDTracker(gate_m=args.gate, max_age=args.max_age)
+    ids_per_frame: list[dict[int, int]] = []
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    for i in tqdm(range(n), desc="Tracking player IDs", unit="frame", dynamic_ncols=True):
+        ok, frame = cap.read()
+        if not ok:
+            break
+        dets, _ = load_people(start + i)
+        ids_per_frame.append(tracker.step(player_observations(frame, dets, H_inv, court, args)))
+    n = len(ids_per_frame)
+    print(f"Assigned {tracker.next_id - 1} player IDs over {n} frames.")
+
+    def tracked(idx_in_clip, dets):
+        return [TrackedDet(tid, dets[di].mask, dets[di].score)
+                for di, tid in sorted(ids_per_frame[idx_in_clip].items(), key=lambda kv: kv[1])]
+
+    # ---- 4. choose targets ---------------------------------------------------
+    sel = min(max(args.select_frame, 0), n - 1)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start + sel)
+    _, sel_frame = cap.read()
+    sel_dets, sel_refs = load_people(start + sel)
+    sel_players = tracked(sel, sel_dets)
+    target_rows = load_targets_csv(args.targets_csv) if args.targets_csv else None
+    if target_rows:
+        targets = list(args.targets) if args.targets else [None, None]
+        all_ids = {tid for frame_ids in ids_per_frame for tid in frame_ids.values()}
+        csv_ids = {t for _, ids in target_rows for t in ids if t is not None}
+        unknown = sorted(csv_ids - all_ids)
+        if unknown:
+            print(f"Warning: IDs {unknown} in {args.targets_csv} are never tracked in this clip "
+                  "(check them in the ID preview / basketball_ids_video.py).")
+        for frame, (a, b) in target_rows:
+            if a is not None and a == b:
+                print(f"Warning: row frame={frame} uses ID {a} in both slots.")
+        print(f"Targets from {args.targets_csv}: {len(target_rows)} rows")
+    elif args.pick:
+        targets = pick_targets(sel_frame, sel_players)
         print(f"Targets: {targets[0]} {targets[1]}  (next time: --targets {targets[0]} {targets[1]})")
     elif args.targets:
         targets = list(args.targets)
     else:
         prev = os.path.splitext(args.output)[0] + "_ids.jpg"
-        cv2.imwrite(prev, id_preview(sel_frame, sel_dets))
-        ids = sorted(d.obj_id for d in sel_dets)
-        print(f"\nTracked {len(ids)} people on clip frame {args.select_frame}: IDs {ids}")
-        print(f"Preview with IDs written to {prev}")
-        print("Re-run with --targets ID1 ID2 (or --pick). SAM 3 won't run again.")
+        vis = draw_referees(id_preview(sel_frame, sel_players), sel_refs)
+        draw_court(vis, H, court)
+        cv2.imwrite(prev, vis)
+        print(f"Players on clip frame {sel}: IDs {[p.obj_id for p in sel_players]}"
+              + (f", plus {len(sel_refs)} referee(s)" if ref_cache else ""))
+        print(f"Preview written to {prev}. Re-run with --targets ID1 ID2 (or --pick).")
         return
 
-    # ---- 3. Court calibration on the first clip frame --------------------------
-    H0, img_pts = calibrate(first, args, court)
-    first_dets = cache.load(start)
-    exclude0 = np.zeros((h, w), np.uint8)
-    for d in first_dets:
-        exclude0 |= d.mask.astype(np.uint8)
-    exclude0 = cv2.dilate(exclude0, np.ones((15, 15), np.uint8))
-    boxes = [tuple(int(v) for v in b.split(",")) for b in args.ignore_box]
-    camera = CameraTracker(H0, cv2.cvtColor(first, cv2.COLOR_BGR2GRAY), exclude0.astype(bool), boxes)
-
-    # ---- 4. Render -------------------------------------------------------------
+    # ---- 5. render -----------------------------------------------------------
     style = DonutStyle(outer_r=args.radius, ring_w=args.ring_width, outline=args.outline,
                        start_deg=args.start_deg, opacity=args.opacity, shade=args.shade)
     table = load_values_csv(args.values_csv) if args.values_csv else None
-    followers = [TargetFollower(t, args.reacquire_m, newborn_frames=int(fps)) for t in targets]
-    first_seen: dict[int, int] = {}
+    def make_follower(tid):
+        return None if tid is None else TargetFollower(tid, args.reacquire_m, newborn_frames=int(fps))
 
-    writer = cv2.VideoWriter(args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    requested = list(targets)                       # ID each slot was asked to follow
+    followers = [make_follower(t) for t in requested]
+    first_seen: dict[int, int] = {}
+    raw_out = args.output if args.no_reencode else os.path.splitext(args.output)[0] + ".raw.mp4"
+    writer = cv2.VideoWriter(raw_out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-    bar = tqdm(total=n, desc="Rendering", unit="frame", dynamic_ncols=True)
-    n_lost = 0
-    for i in range(n):
-        idx = start + i
+    for i in tqdm(range(n), desc="Rendering", unit="frame", dynamic_ncols=True):
         ok, frame = cap.read()
         if not ok:
             break
-        dets = cache.load(idx)
-        for d in dets:
-            first_seen.setdefault(d.obj_id, idx)
-        by_id = {d.obj_id: d for d in dets}
-        exclude = np.zeros((h, w), np.uint8)
-        for d in dets:
-            exclude |= d.mask.astype(np.uint8)
-        exclude = cv2.dilate(exclude, np.ones((15, 15), np.uint8)).astype(bool)
-
-        H = H0 if i == 0 else camera.update(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), exclude)
-        out = frame.copy()
-        if H is None:
-            n_lost += 1
-            for f in followers:
-                f.track.pos = None
-        else:
-            H_inv = np.linalg.inv(H)
-            occ = build_occluder(dets, frame.shape, args.occluder_thresh, feather=0.8)
-            vals = values_at(idx, table, tuple(args.values))
-            taken = {f.obj_id for f in followers}
-            for f in followers:
-                d = f.find(dets, by_id, first_seen, idx, H_inv, taken)
-                pos = None
-                if d is not None:
-                    gp = ground_point(d.mask)
-                    if gp is not None:
-                        pos = to_court(H_inv, gp)
-                        f.last_seen_pos = pos
-                f.track.update(pos, args.smooth, args.hold)
-            # far rings first
-            order = sorted(range(2), key=lambda k: -1e9 if followers[k].track.pos is None
-                           else followers[k].track.pos[1])
-            for k in order:
-                if followers[k].track.pos is not None:
-                    render_donut(out, occ, H, followers[k].track.pos, vals[k], style)
-            if args.debug:
-                out = id_preview(out, dets, highlight={f.obj_id for f in followers})
-                draw_court(out, H, court)
-        if args.debug and H is None:
-            cv2.putText(out, "camera tracking lost", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
-                        (0, 0, 255), 2, cv2.LINE_AA)
+        idx = start + i
+        dets, refs = load_people(idx)
+        players = tracked(i, dets)
+        for p in players:
+            first_seen.setdefault(p.obj_id, idx)
+        by_id = {p.obj_id: p for p in players}
+        occ = (np.zeros(frame.shape[:2], np.float32) if args.donuts_only
+               else build_occluder(dets + refs, frame.shape, args.occluder_thresh, feather=0.8))
+        vals = values_at(idx, table, tuple(args.values))
+        if target_rows:
+            want = targets_at(idx, target_rows, tuple(targets))
+            for k in range(2):
+                if want[k] != requested[k]:         # slot switches player: start fresh, no glide
+                    requested[k] = want[k]
+                    followers[k] = make_follower(want[k])
+        taken = {f.obj_id for f in followers if f is not None}
+        for f in followers:
+            if f is None:
+                continue
+            d = f.find(players, by_id, first_seen, idx, H_inv, taken)
+            pos = None
+            if d is not None:
+                gp = ground_point(d.mask)
+                if gp is not None:
+                    pos = to_court(H_inv, gp)
+                    f.last_seen_pos = pos
+            f.track.update(pos, args.smooth, args.hold)
+        out = np.full_like(frame, 255) if args.donuts_only else frame.copy()
+        active = [k for k in range(2) if followers[k] is not None and followers[k].track.pos is not None]
+        for k in sorted(active, key=lambda k: followers[k].track.pos[1]):   # far rings first
+            render_donut(out, occ, H, followers[k].track.pos, vals[k], style)
+        if args.debug and not args.donuts_only:
+            out = draw_referees(id_preview(out, players, highlight=taken), refs)
+            draw_court(out, H, court)
         writer.write(out)
-        bar.update(1)
-        bar.set_postfix_str(f"people {len(dets)}, targets "
-                            + "/".join(str(f.obj_id) for f in followers)
-                            + (", camera LOST" if H is None else ""))
-    bar.close()
     cap.release()
     writer.release()
+    if not args.no_reencode:
+        if reencode_h264(raw_out, args.output):
+            os.remove(raw_out)
+        else:
+            os.replace(raw_out, args.output)
+            print("WARNING: ffmpeg not found or failed; the output is mp4v and will NOT play in Chrome. "
+                  "Install ffmpeg and re-run, or convert it yourself.")
     print(f"Done -> {args.output}")
-    if n_lost:
-        print(f"Camera tracking was lost on {n_lost} frames (cut/replay?); no rings were drawn there.")
 
 
 if __name__ == "__main__":
