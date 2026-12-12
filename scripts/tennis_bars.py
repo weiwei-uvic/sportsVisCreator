@@ -372,14 +372,14 @@ def scale_at(H: np.ndarray, pos_m: np.ndarray) -> float:
 # ===========================================================================
 
 
-WHITE = np.array([230, 230, 230], np.float32)  # #E6E6E6
+WHITE = np.array([193, 193, 195], np.float32)  # #E6E6E6
 RED = np.array([56, 7, 233], np.float32)       # #E90738 (OpenCV stores BGR)
 BLACK = np.array([60, 60, 60], np.float32)        # #3C3C3C
 
 
 @dataclass
 class BarStyle:
-    band_len: float = 5.34     # m, = ring perimeter 2 pi r
+    band_len: float = 2.5     # m, = ring diameter 2 r
     band_h: float = 0.28       # m, = ring band width
     outline: float = 0.045     # m, = ring outline
     gap: float = 0.25          # m, between the top of the head and the bar
@@ -406,6 +406,9 @@ def render_bar(frame: np.ndarray, cx: float, bottom_y: float, ppm: float, value:
     Composite one bar into `frame` (in place). The bar is screen-aligned,
     centred on x = cx, with its lower outline edge at y = bottom_y, sized
     with `ppm` pixels per metre.
+
+    `opacity` applies only to the grey background (black outline + white
+    band). The red fill is always drawn solid, on top of the background.
     """
     h, w = frame.shape[:2]
     value = float(np.clip(value, 0.0, 1.0))
@@ -446,17 +449,30 @@ def render_bar(frame: np.ndarray, cx: float, bottom_y: float, ppm: float, value:
     if st.soften > 0:   # soften only the silhouette; inner boundaries stay crisp
         a_all = cv2.GaussianBlur(a_all, (0, 0), st.soften)
 
-    col = np.empty((rh, rw, 3), np.float32)
-    col[:] = BLACK
-    col = col * (1 - a_band[..., None]) + WHITE * a_band[..., None]
-    col = col * (1 - a_red[..., None]) + RED * a_red[..., None]
-    alpha = a_all * st.opacity
+    # Background (outline + white band), rendered at `opacity`.
+    col_bg = np.empty((rh, rw, 3), np.float32)
+    col_bg[:] = BLACK
+    col_bg = col_bg * (1 - a_band[..., None]) + WHITE * a_band[..., None]
+    alpha_bg = a_all * st.opacity
 
+    # Crop to the visible region of the frame.
     sx, sy = x0c - x0, y0c - y0
     ex, ey = sx + (x1c - x0c), sy + (y1c - y0c)
-    col, alpha = col[sy:ey, sx:ex], alpha[sy:ey, sx:ex]
+    col_bg, alpha_bg = col_bg[sy:ey, sx:ex], alpha_bg[sy:ey, sx:ex]
+    a_all_c = a_all[sy:ey, sx:ex]
+    a_red = a_red[sy:ey, sx:ex]
+
     bg = frame[y0c:y1c, x0c:x1c].astype(np.float32)
-    out = bg * (1 - alpha[..., None]) + col * alpha[..., None]
+
+    # 1) Composite the semi-transparent background.
+    out = bg * (1 - alpha_bg[..., None]) + col_bg * alpha_bg[..., None]
+
+    # 2) Composite the red fill at full strength. It is clipped to the bar's
+    #    silhouette (a_all_c) so it never bleeds past the softened outline,
+    #    but it is NOT multiplied by `opacity`.
+    a_red = a_red * a_all_c
+    out = out * (1 - a_red[..., None]) + RED * a_red[..., None]
+
     frame[y0c:y1c, x0c:x1c] = np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -684,7 +700,7 @@ def main():
     ap.add_argument("--side-margin", type=float, default=4.0, help="m allowed outside the sidelines")
     ap.add_argument("--back-margin", type=float, default=7.0, help="m allowed behind the baselines")
     # bar size: same settings (and defaults) as the ring in tennis_donuts.py
-    ap.add_argument("--radius", type=float, default=0.85,
+    ap.add_argument("--radius", type=float, default=0.35,
                     help="ring radius (m) of tennis_donuts.py; bar band length = ring perimeter")
     ap.add_argument("--perimeter-at", choices=["outer", "center", "inner"], default="outer",
                     help="where the ring perimeter is measured: outer edge of the white/red band "
@@ -695,7 +711,9 @@ def main():
     ap.add_argument("--gap", type=float, default=0.25, help="space between head and bar (m)")
     ap.add_argument("--fill-from", choices=["left", "right"], default="left",
                     help="side of the bar where the red fill starts")
-    ap.add_argument("--opacity", type=float, default=1.0, help="bar opacity (1 = solid)")
+    ap.add_argument("--opacity", type=float, default=0.8,
+                    help="opacity of the bar's grey background (outline + white band); "
+                         "the red fill is always solid")
     ap.add_argument("--smooth", type=float, default=0.55, help="EMA factor for position (1 = no smoothing)")
     ap.add_argument("--hold", type=int, default=8, help="frames to keep a bar when the player is lost")
     ap.add_argument("--scene-check", type=float, default=0.5,
@@ -736,7 +754,8 @@ def main():
 
     r_perim = {"outer": args.radius, "center": args.radius - args.ring_width / 2,
                "inner": args.radius - args.ring_width}[args.perimeter_at]
-    style = BarStyle(band_len=2 * np.pi * r_perim, band_h=args.ring_width, outline=args.outline,
+    style = BarStyle(#band_len=2 *  r_perim, 
+                    band_h=args.ring_width, outline=args.outline,
                      gap=args.gap, opacity=args.opacity, fill_from=args.fill_from)
     table = load_values_csv(args.values_csv) if args.values_csv else None
 

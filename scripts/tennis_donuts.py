@@ -355,7 +355,7 @@ class DonutStyle:
     ring_w: float = 0.28      # metres (white/red band)
     outline: float = 0.025    # metres (black outline, each side)
     start_deg: float = 90.0   # where the red arc starts: 0 = 12 o'clock (far baseline), 90 = 3 o'clock
-    opacity: float = 0.75      # 1 = solid, no court showing through
+    opacity: float = 0.8     # 1 = solid, no court showing through; affects only outline+white band
     shade: float = 0.0        # 0 = exact flat colours (default), 1 = follow court lighting/shadows
     soften: float = 0.6       # px gaussian sigma to match footage softness
     ss: int = 4               # supersampling factor
@@ -381,7 +381,12 @@ def _wedge_pts(center: np.ndarray, r: float, a0: float, a1: float, n: int) -> np
 
 def render_donut(frame: np.ndarray, occluder: np.ndarray, H: np.ndarray,
                  center_m: np.ndarray, value: float, st: DonutStyle) -> None:
-    """Composite one donut into `frame` (in place). `occluder` is float HxW in [0,1]."""
+    """
+    Composite one donut into `frame` (in place). `occluder` is float HxW in [0,1].
+
+    `opacity` applies only to the grey background (black outline + white
+    band). The red arc is always drawn solid, on top of the background.
+    """
     h, w = frame.shape[:2]
     value = float(np.clip(value, 0.0, 1.0))
     R_out = st.outer_r + st.outline
@@ -439,17 +444,18 @@ def render_donut(frame: np.ndarray, occluder: np.ndarray, H: np.ndarray,
         # black/white/red boundaries stay crisp so colours remain exact
         a_outline = cv2.GaussianBlur(a_outline, k, st.soften)
 
-    # colour layers: black -> white -> red
-    col = np.empty((rh, rw, 3), np.float32)
-    col[:] = BLACK
-    col = col * (1 - a_ring[..., None]) + WHITE * a_ring[..., None]
-    col = col * (1 - a_red[..., None]) + RED * a_red[..., None]
-    alpha = a_outline * st.opacity
+    # Background (outline + white band), rendered at `opacity`.
+    col_bg = np.empty((rh, rw, 3), np.float32)
+    col_bg[:] = BLACK
+    col_bg = col_bg * (1 - a_ring[..., None]) + WHITE * a_ring[..., None]
+    alpha_bg = a_outline * st.opacity
 
     # crop ROI to frame
     sx, sy = x0c - x0, y0c - y0
     ex, ey = sx + (x1c - x0c), sy + (y1c - y0c)
-    col, alpha = col[sy:ey, sx:ex], alpha[sy:ey, sx:ex]
+    col_bg, alpha_bg = col_bg[sy:ey, sx:ex], alpha_bg[sy:ey, sx:ex]
+    a_outline_c = a_outline[sy:ey, sx:ex]
+    a_red = a_red[sy:ey, sx:ex]
     bg = frame[y0c:y1c, x0c:x1c].astype(np.float32)
 
     # lighting: follow local court luminance (player shadows darken the paint)
@@ -459,18 +465,26 @@ def render_donut(frame: np.ndarray, occluder: np.ndarray, H: np.ndarray,
         k = 7 if min(gray.shape) > 7 else 3
         lum = cv2.medianBlur(gray, k).astype(np.float32)
         lum = cv2.GaussianBlur(lum, (0, 0), 2.0)
-        ring_px = alpha > 0.5
+        ring_px = alpha_bg > 0.5
         ref = np.median(lum[ring_px]) if ring_px.sum() > 20 else np.median(lum)
         # darken-only: shadows dim the paint, but surface colour changes don't brighten it
         gain = np.clip(lum / max(ref, 1.0), 0.35, 1.0)
         gain = 1 + st.shade * (gain - 1)
-        col = col * gain[..., None]
+        col_bg = col_bg * gain[..., None]
 
     # occlusion by players (feet/legs stand "on top" of the painted ring)
     occ = occluder[y0c:y1c, x0c:x1c]
-    alpha = alpha * (1 - occ)
+    alpha_bg = alpha_bg * (1 - occ)
 
-    out = bg * (1 - alpha[..., None]) + col * alpha[..., None]
+    # 1) Composite the semi-transparent background.
+    out = bg * (1 - alpha_bg[..., None]) + col_bg * alpha_bg[..., None]
+
+    # 2) Composite the red arc at full strength. It is clipped to the ring's
+    #    silhouette (a_outline_c) so it never bleeds past the softened edge,
+    #    and it is occluded by players, but it is NOT multiplied by `opacity`.
+    a_red = a_red * a_outline_c * (1 - occ)
+    out = out * (1 - a_red[..., None]) + RED * a_red[..., None]
+
     frame[y0c:y1c, x0c:x1c] = np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -744,7 +758,9 @@ def main():
     ap.add_argument("--start-deg", type=float, default=90.0,
                     help="where the red arc starts, in degrees clockwise from 12 o'clock "
                          "(90 = 3 o'clock, the default; 0 = 12 o'clock)")
-    ap.add_argument("--opacity", type=float, default=1.0, help="ring opacity (1 = solid)")
+    ap.add_argument("--opacity", type=float, default=0.8,
+                    help="opacity of the donut's grey background (outline + white band); "
+                         "the red arc is always solid")
     ap.add_argument("--shade", type=float, default=0.0,
                     help="0 = exact colours (default); up to 1 = darken the ring under shadows")
     ap.add_argument("--smooth", type=float, default=0.55, help="EMA factor for foot position (1 = no smoothing)")

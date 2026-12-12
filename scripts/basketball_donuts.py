@@ -1139,7 +1139,7 @@ def main():
     ap.add_argument("--ring-width", type=float, default=0.28)
     ap.add_argument("--outline", type=float, default=0.045)
     ap.add_argument("--start-deg", type=float, default=90.0)
-    ap.add_argument("--opacity", type=float, default=1.0, help="ring opacity (1 = solid)")
+    ap.add_argument("--opacity", type=float, default=0.8, help="ring opacity (1 = solid)")
     ap.add_argument("--shade", type=float, default=0.0,
                     help="0 = exact colours (default); up to 1 = darken the ring under shadows")
     ap.add_argument("--smooth", type=float, default=0.55)
