@@ -2,11 +2,12 @@
 - [x] Create all videos for Tennis-Donut
 - [ ] Create all videos for Tennis-Bar
 - [ ] Create all videos for Basketball-Donut
+- [ ] Compress the videos
 
 
 # Video Generator Notes 
 
-To clip a video using ffmepg: ffmpeg -ss 00:13:10 -t 5 -i Uvic_Bishop_semifinal.mp4 -c:v libx264 -crf 18 -c:a aac clip_1.mp4
+To clip a video using ffmepg: ffmpeg -ss 00:13:10 -t 5 -i Uvic_Bishop_semifinal.mp4 -c:v libx264 -crf 23 -c:a aac clip_1.mp4
 
 ## Activate to run SAM3:
 1. Activate python environment: source ~/sam3-env/bin/activate
@@ -376,9 +377,16 @@ python scripts/swim_vis.py swimming/clip_1.mp4 swimming/rendered_clips/WithBG/cl
 *make sure four of them are from left to right, four of them are from right to left, two *
 
 clip_1: 00:04:50 - 00:04:55     #r-l
-clip_2: 00:06:20 - 00:06:25     #l-r
-clip_3: 00:07:20 - 00:07:25     #l-r
-clip_4: 00:08:57 - 00:09:02     #r-l
+clip_2: 00:05:02 - 00:05:07     #l-r
+clip_3: 00:05:52 - 00:05:57     #r-l
+clip_4: 00:06:20 - 00:06:25     #l-r
+clip_5: 00:06:51 - 00:05:56     #r-l
+clip_6: 00:07:06 - 00:07:11     #l-r
+clip_7: 00:07:20 - 00:07:25     #l-r
+clip_8: 00:08:57 - 00:09:02     #r-l
+
+
+
 
 clip_4: 00:10:41 - 00:10:45
 clip_5: 00:13:56 - 00:14:01

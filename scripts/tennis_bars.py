@@ -20,6 +20,8 @@ So a value fills the same length of red on the bar as on the ring.
 Colours and look are the same as the ring: black outline #000000, white band
 #FFFFFF, red #E90738 filling the band from the left by `value`
 (0.25 -> left quarter red), solid, exact colours.
+--opacity makes only the white (unfilled) part of the band translucent; the
+red fill and the black outline always stay fully opaque.
 
 Standalone. The SAM 3 cache is the same as tennis_donuts.py's
 ('<video name>.sam3cache/tennis-player/'), so frames already segmented by
@@ -36,6 +38,28 @@ same scale, so the bar is sized with it, and the player's height (head top
 above the floor point) is measured with it too, which places the bar a fixed
 real distance (--gap) above the head.
 
+Matching the donut's pixel area (default)
+-----------------------------------------
+The ring lies flat on the court, so the camera foreshortens it, while the bar
+stands upright and is not foreshortened. At the same metres-to-pixels scale
+the bar would therefore cover many more pixels than the ring. So, on the
+first frame where the NEAR player is found, the script
+  1. projects the ring's outer and inner outline circles through H (centred on
+     the near player's floor point, same --radius/--ring-width/--outline as
+     tennis_donuts.py) and takes the area between them with the shoelace
+     formula: the ring's silhouette in pixels, outline included, ignoring
+     occlusion by the player;
+  2. computes the bar's area at the normal scale,
+     (band_len + 2 outline) x (band_h + 2 outline) x scale_at(H, pos)^2;
+  3. sets one factor k = sqrt(ring area / bar area).
+Every bar (near and far) is then drawn k times smaller than before, as a
+whole (length, height and outline together, so its shape is unchanged). k
+stays fixed for the video, so the far player's bar is smaller than the near
+one's by the usual perspective scaling, and a bar's area follows its player's
+depth after the first frame. The bar's position above the head is unchanged.
+Bars are not drawn before the reference frame (normally frame --start).
+--no-match-donut-area switches this off (bars at the real-size scale).
+
 Install
 -------
     # SAM 3 (needs Python 3.12+, PyTorch 2.7+, CUDA GPU)
@@ -45,7 +69,7 @@ Install
 
 Usage
 -----
-    python tennis_bars.py match.mp4 out.mp4 --values 0.25 0.7 \
+    python tennis_bars.py match.mp4 out.mp4 --values 0.25 0.7 \\
         --court "575,305;1345,305;1640,905;280,905"
 
     --values takes NEAR player first, then FAR player.
@@ -367,26 +391,57 @@ def scale_at(H: np.ndarray, pos_m: np.ndarray) -> float:
     return float(np.linalg.norm(p[1] - p[0]))
 
 
+def polygon_area(p: np.ndarray) -> float:
+    """Shoelace area of a closed polygon (N x 2)."""
+    x, y = p[:, 0].astype(np.float64), p[:, 1].astype(np.float64)
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def donut_area_px(H: np.ndarray, center_m: np.ndarray, radius: float, ring_width: float,
+                  outline: float, n: int = 512) -> float:
+    """
+    Pixel area of the ring tennis_donuts.py draws at `center_m` (court metres):
+    the area between the projected outer outline circle (radius + outline) and
+    inner outline circle (radius - ring_width - outline), outline included,
+    ignoring occlusion and the frame border.
+    """
+    def circle(r):
+        t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        return to_image(H, np.stack([center_m[0] + r * np.sin(t), center_m[1] - r * np.cos(t)], 1))
+
+    r_out = radius + outline
+    r_in_out = max(0.0, radius - ring_width - outline)
+    area = polygon_area(circle(r_out))
+    if r_in_out > 0:
+        area -= polygon_area(circle(r_in_out))
+    return area
+
+
 # ===========================================================================
 # Bar renderer
 # ===========================================================================
 
 
-WHITE = np.array([193, 193, 195], np.float32)  # #E6E6E6
-RED = np.array([56, 7, 233], np.float32)       # #E90738 (OpenCV stores BGR)
-BLACK = np.array([60, 60, 60], np.float32)        # #3C3C3C
+
+WHITE = np.array([193, 193, 195], np.float32)  # #C3C1C1 (OpenCV stores BGR)
+RED = np.array([56, 7, 233], np.float32)       # #E90738
+BLACK = np.array([60, 60, 60], np.float32)     # #3C3C3C
 
 
 @dataclass
 class BarStyle:
-    band_len: float = 2.5     # m, = ring diameter 2 r
+    band_len: float = 5.34     # m, = ring perimeter 2 pi r
     band_h: float = 0.28       # m, = ring band width
     outline: float = 0.045     # m, = ring outline
     gap: float = 0.25          # m, between the top of the head and the bar
-    opacity: float = 0.75
+    opacity: float = 1.0
     fill_from: str = "left"    # where the red fill starts: left | right
     soften: float = 0.6        # px blur of the bar's silhouette only
     ss: int = 4                # supersampling factor
+
+    def area_m2(self) -> float:
+        """Silhouette area of the bar in m^2 (outline included)."""
+        return (self.band_len + 2 * self.outline) * (self.band_h + 2 * self.outline)
 
 
 @dataclass
@@ -406,9 +461,6 @@ def render_bar(frame: np.ndarray, cx: float, bottom_y: float, ppm: float, value:
     Composite one bar into `frame` (in place). The bar is screen-aligned,
     centred on x = cx, with its lower outline edge at y = bottom_y, sized
     with `ppm` pixels per metre.
-
-    `opacity` applies only to the grey background (black outline + white
-    band). The red fill is always drawn solid, on top of the background.
     """
     h, w = frame.shape[:2]
     value = float(np.clip(value, 0.0, 1.0))
@@ -449,30 +501,20 @@ def render_bar(frame: np.ndarray, cx: float, bottom_y: float, ppm: float, value:
     if st.soften > 0:   # soften only the silhouette; inner boundaries stay crisp
         a_all = cv2.GaussianBlur(a_all, (0, 0), st.soften)
 
-    # Background (outline + white band), rendered at `opacity`.
-    col_bg = np.empty((rh, rw, 3), np.float32)
-    col_bg[:] = BLACK
-    col_bg = col_bg * (1 - a_band[..., None]) + WHITE * a_band[..., None]
-    alpha_bg = a_all * st.opacity
+    col = np.empty((rh, rw, 3), np.float32)
+    col[:] = BLACK
+    col = col * (1 - a_band[..., None]) + WHITE * a_band[..., None]
+    col = col * (1 - a_red[..., None]) + RED * a_red[..., None]
+    # opacity applies to the white (unfilled) part of the band only; the red fill
+    # and the black outline are always fully opaque
+    a_white = a_band * (1 - a_red)
+    alpha = a_all * (1 - (1 - st.opacity) * a_white)
 
-    # Crop to the visible region of the frame.
     sx, sy = x0c - x0, y0c - y0
     ex, ey = sx + (x1c - x0c), sy + (y1c - y0c)
-    col_bg, alpha_bg = col_bg[sy:ey, sx:ex], alpha_bg[sy:ey, sx:ex]
-    a_all_c = a_all[sy:ey, sx:ex]
-    a_red = a_red[sy:ey, sx:ex]
-
+    col, alpha = col[sy:ey, sx:ex], alpha[sy:ey, sx:ex]
     bg = frame[y0c:y1c, x0c:x1c].astype(np.float32)
-
-    # 1) Composite the semi-transparent background.
-    out = bg * (1 - alpha_bg[..., None]) + col_bg * alpha_bg[..., None]
-
-    # 2) Composite the red fill at full strength. It is clipped to the bar's
-    #    silhouette (a_all_c) so it never bleeds past the softened outline,
-    #    but it is NOT multiplied by `opacity`.
-    a_red = a_red * a_all_c
-    out = out * (1 - a_red[..., None]) + RED * a_red[..., None]
-
+    out = bg * (1 - alpha[..., None]) + col * alpha[..., None]
     frame[y0c:y1c, x0c:x1c] = np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -700,20 +742,22 @@ def main():
     ap.add_argument("--side-margin", type=float, default=4.0, help="m allowed outside the sidelines")
     ap.add_argument("--back-margin", type=float, default=7.0, help="m allowed behind the baselines")
     # bar size: same settings (and defaults) as the ring in tennis_donuts.py
-    ap.add_argument("--radius", type=float, default=0.35,
+    ap.add_argument("--radius", type=float, default=0.85,
                     help="ring radius (m) of tennis_donuts.py; bar band length = ring perimeter")
-    ap.add_argument("--perimeter-at", choices=["outer", "center", "inner"], default="outer",
+    ap.add_argument("--perimeter-at", choices=["outer", "center", "inner"], default="center",
                     help="where the ring perimeter is measured: outer edge of the white/red band "
                          "(2 pi radius, default), its middle, or its inner edge")
     ap.add_argument("--ring-width", type=float, default=0.28,
                     help="ring band width (m) of tennis_donuts.py; = bar band height")
-    ap.add_argument("--outline", type=float, default=0.045, help="black outline width (m)")
+    ap.add_argument("--outline", type=float, default=0, help="black outline width (m)")
+    ap.add_argument("--no-match-donut-area", action="store_true",
+                    help="don't shrink the bars so that the near player's bar covers the same number of "
+                         "pixels as the near player's ring on the first frame (default: match)")
     ap.add_argument("--gap", type=float, default=0.25, help="space between head and bar (m)")
     ap.add_argument("--fill-from", choices=["left", "right"], default="left",
                     help="side of the bar where the red fill starts")
     ap.add_argument("--opacity", type=float, default=0.8,
-                    help="opacity of the bar's grey background (outline + white band); "
-                         "the red fill is always solid")
+                    help="opacity of the white part of the bar only (1 = solid); red fill and outline are always solid")
     ap.add_argument("--smooth", type=float, default=0.55, help="EMA factor for position (1 = no smoothing)")
     ap.add_argument("--hold", type=int, default=8, help="frames to keep a bar when the player is lost")
     ap.add_argument("--scene-check", type=float, default=0.5,
@@ -754,10 +798,14 @@ def main():
 
     r_perim = {"outer": args.radius, "center": args.radius - args.ring_width / 2,
                "inner": args.radius - args.ring_width}[args.perimeter_at]
-    style = BarStyle(#band_len=2 *  r_perim, 
-                    band_h=args.ring_width, outline=args.outline,
+    style = BarStyle(band_len=2 * np.pi * r_perim, band_h=args.ring_width, outline=args.outline,
                      gap=args.gap, opacity=args.opacity, fill_from=args.fill_from)
     table = load_values_csv(args.values_csv) if args.values_csv else None
+
+    # Linear size factor applied to every bar so that the near player's bar has the
+    # same pixel area as the near player's ring on the reference frame (see docstring).
+    match_area = not args.no_match_donut_area
+    bar_scale = None if match_area else 1.0
 
     cache = None
     if not args.no_cache:
@@ -819,15 +867,26 @@ def main():
                     if top is not None and ppm > 0:
                         heights[side].update((gy - top) / ppm)
 
+            # reference frame: first one with the near player -> fix the bar size factor
+            if bar_scale is None and picked["near"] is not None:
+                near_pos = tracks["near"].pos
+                ring_px = donut_area_px(H, near_pos, args.radius, args.ring_width, args.outline)
+                bar_px = style.area_m2() * scale_at(H, near_pos) ** 2
+                if ring_px > 0 and bar_px > 0:
+                    bar_scale = float(np.sqrt(ring_px / bar_px))
+                    progress.write(f"Frame {idx}: near ring {ring_px:.0f} px, bar at full scale {bar_px:.0f} px "
+                                   f"-> bars drawn at {bar_scale:.3f}x so the near bar covers {ring_px:.0f} px.")
+
             v_near, v_far = values_at(idx, table, tuple(args.values))
             # far bar first, then near (the near one is closer to the camera)
             for side, val in (("far", v_far), ("near", v_near)):
                 pos, hm = tracks[side].pos, heights[side].h_m
-                if pos is None or hm is None:
+                if pos is None or hm is None or bar_scale is None:
                     continue
                 ppm = scale_at(H, pos)
                 gx, gy = to_image(H, np.float32([pos]))[0]
-                render_bar(out, float(gx), float(gy - (hm + style.gap) * ppm), ppm, val, style)
+                # position above the head uses the true scale; only the bar itself is resized
+                render_bar(out, float(gx), float(gy - (hm + style.gap) * ppm), ppm * bar_scale, val, style)
 
             if args.debug:
                 for d in dets:

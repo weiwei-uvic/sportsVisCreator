@@ -7,17 +7,18 @@ Donut rings and bar gauges for chosen swimmers in a broadcast swimming clip
 water, drawn with the pool's perspective, and follow the camera as it pans.
 They are always fully visible: drawn on top of hands, splash and water.
 
-* Donut (--donuts LANE ...): an oval ring on the water centred on the
-  swimmer, long enough along the lane to surround the whole body (default
-  2 m x 2 m outside).
+* Donut (--donuts LANE ...): an oval ring on the water that follows the
+  swimmer, just behind her feet, like the bars (default 3 m x 2 m outside).
+  --ring-position center puts it around the swimmer instead, ahead in front.
 * Bar (--bars LANE ...): a flat plate on the water in the swimmer's lane,
   trailing behind her like the broadcaster's speed plates (default 5 m x
-  0.7 m), or leading in front (--bar-side ahead).
+  0.7 m), or leading in front (--bar-side ahead). With a ring on the same
+  side, the bar starts after the ring.
 Pick any lanes for either, e.g. --donuts 4 3 --bars 4: donuts for lanes 4 and
 3, a bar only for lane 4.
 
 Colours and value logic match tennis_donuts.py / tennis_bars.py: black
-outline #000000, white band #FFFFFF, red #E90738. A value of 0.25 makes a
+outline #3C3C3C, light band #C3C1C1, red #E90738 (project colours). A value of 0.25 makes a
 quarter of the ring's perimeter red (clockwise from --start-deg) and a
 quarter of the bar's length red (from --fill-from).
 
@@ -108,9 +109,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-WHITE = np.array([193, 193, 195], np.float32)  # #E6E6E6
-RED = np.array([56, 7, 233], np.float32)       # #E90738 (OpenCV stores BGR)
-BLACK = np.array([60, 60, 60], np.float32)        # #3C3C3C
+# Project colours (OpenCV stores BGR)
+WHITE = np.array([193, 193, 195], np.float32)  # #C3C1C1
+RED = np.array([56, 7, 233], np.float32)       # #E90738
+BLACK = np.array([60, 60, 60], np.float32)     # #3C3C3C
 
 
 # ===========================================================================
@@ -146,7 +148,7 @@ def write_video(frames_iter, path, fps, size, audio_src):
     wr.release()
     if tmp:
         cmd = [ffmpeg, "-v", "error", "-y", "-i", tmp, "-i", audio_src, "-map", "0:v", "-map", "1:a?",
-               "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "16",
+               "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "23",
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", path]
         if subprocess.run(cmd).returncode == 0:
             os.remove(tmp)
@@ -567,24 +569,27 @@ class BarStyle:
     length: float = 5.0      # m, along the lane (white/red band)
     width: float = 0.7       # m, across the lane (white/red band)
     outline: float = 0.045   # m
-    gap: float = 0.3         # m, between the ring's outer edge and the bar
+    gap: float = 0.3         # m, between the swimmer (or the ring on that side) and the bar
     side: str = "behind"     # behind | ahead of the swimmer
     fill_from: str = "left"  # left | right (on screen) | swimmer
     soften: float = 0.6
     opacity: tuple = (1.0, 1.0, 1.0)   # white, red, outline
 
 
-def bar_geometry(c, d, st, ring_half_len):
-    """Corner coordinates (pool) of the bar band; d = swimming direction (+1/-1 along x)."""
+def bar_geometry(c, d, st, clear):
+    """
+    Near and far ends (pool x) of the bar band. d = swimming direction (+1/-1 along x);
+    clear = distance from the swimmer's centre kept free on the bar's side (body or ring).
+    """
     s = -d if st.side == "behind" else d
-    near = c[0] + s * (ring_half_len + st.outline + st.gap + st.outline)
+    near = c[0] + s * (clear + st.gap + st.outline)
     far = near + s * st.length
     return near, far
 
 
-def render_bar(frame, occ, H, c, d, value, st, ring_half_len):
+def render_bar(frame, occ, H, c, d, value, st, clear):
     value = float(np.clip(value, 0, 1))
-    near, far = bar_geometry(c, d, st, ring_half_len)
+    near, far = bar_geometry(c, d, st, clear)
     lo, hi = min(near, far), max(near, far)
     y0, y1, o = c[1] - st.width / 2, c[1] + st.width / 2, st.outline
     rect = lambda xa, xb, ya, yb: np.array([[xa, ya], [xb, ya], [xb, yb], [xa, yb]], float)
@@ -737,22 +742,30 @@ def main():
                     help="don't detect repeated frames (by default overlays hold still on frames that "
                          "repeat the previous one, as in 25 -> 30 fps conversions)")
     # ring
-    ap.add_argument("--ring-length", type=float, default=3.0, help="ring length along the lane (m, outer band edge)")
+    ap.add_argument("--ring-length", type=float, default=2.0, help="ring length along the lane (m, outer band edge)")
     ap.add_argument("--ring-width", type=float, default=2.0,
                     help="ring width across the lane (m, outer band edge); keep < lane width - 0.2")
     ap.add_argument("--band", type=float, default=0.28, help="width of the white/red band (m)")
-    ap.add_argument("--outline", type=float, default=0.045, help="black outline (m)")
-    ap.add_argument("--start-deg", type=float, default=3.0,
+    ap.add_argument("--outline", type=float, default=0, help="black outline (m)")
+    ap.add_argument("--ring-position", choices=["behind", "center", "ahead"], default="behind",
+                    help="behind the swimmer, following her like the bars (default), centred around her, "
+                         "or ahead of her")
+    ap.add_argument("--ring-gap", type=float, default=0.3,
+                    help="space between the swimmer and a ring placed behind/ahead (m)")
+    ap.add_argument("--body-length", type=float, default=2.0,
+                    help="swimmer length kept clear around the body centre, head to feet (m); "
+                         "rings and bars behind/ahead start beyond it")
+    ap.add_argument("--start-deg", type=float, default=90.0,
                     help="where the ring's red starts, clockwise from 12 o'clock (12 = far side of the lane)")
     # opacity
-    ap.add_argument("--opacity", type=float, default=None,
+    ap.add_argument("--opacity", type=float, default=0.8,
                     help="opacity of the whole ring and bar, 0..1 (sets all three below)")
-    ap.add_argument("--white-opacity", type=float, default=None, help="opacity of the white part, 0..1 (default 1)")
-    ap.add_argument("--red-opacity", type=float, default=None, help="opacity of the red part, 0..1 (default 1)")
-    ap.add_argument("--outline-opacity", type=float, default=None, help="opacity of the black outline, 0..1 (default 1)")
+    ap.add_argument("--white-opacity", type=float, default=0.8, help="opacity of the white part, 0..1 (default 0.8)")
+    ap.add_argument("--red-opacity", type=float, default=0.8, help="opacity of the red part, 0..1 (default 0.8)")
+    ap.add_argument("--outline-opacity", type=float, default=0.8, help="opacity of the black outline, 0..1 (default 0.8)")
     # bar
-    ap.add_argument("--bar-length", type=float, default=5.0, help="bar length along the lane (m)")
-    ap.add_argument("--bar-width", type=float, default=0.7, help="bar width across the lane (m)")
+    ap.add_argument("--bar-length", type=float, default=3.0, help="bar length along the lane (m)")
+    ap.add_argument("--bar-width", type=float, default=0.5, help="bar width across the lane (m)")
     ap.add_argument("--bar-gap", type=float, default=0.3,
                     help="space between the swimmer's ring area and the bar (m)")
     ap.add_argument("--bar-side", choices=["behind", "ahead"], default="behind")
@@ -858,6 +871,8 @@ def main():
     if donut_lanes and ring.half_wid + ring.outline > geo.lane_w / 2:
         print("Warning: the ring is wider than the lane; it will cover the lane ropes.")
     table = load_values_csv(args.values_csv, lanes) if args.values_csv else None
+    ring_sign = {"behind": -1, "center": 0, "ahead": 1}[args.ring_position]
+    ring_shift = args.body_length / 2 + args.ring_gap + ring.half_len + ring.outline   # centre offset (m)
     order = sorted(range(len(lanes)), key=lambda k: geo.center_y(lanes[k]))      # far lanes first
 
     def outside_pool(H):
@@ -876,6 +891,23 @@ def main():
         out = frame.copy()
         H = Hs[i]
         cs = {ln: np.array([paths[ln].x_at(i), geo.center_y(ln)]) for ln in lanes}
+        dirs = {ln: paths[ln].direction(i) for ln in lanes}
+
+        def ring_center(ln):
+            """Ring centre: on the swimmer, or behind / ahead of her along the lane."""
+            return cs[ln] + [ring_sign * dirs[ln] * ring_shift, 0.0]
+
+        def bar_clear(ln):
+            """Distance from the swimmer's centre the bar keeps free (her body, and her ring if in the way)."""
+            clear = args.body_length / 2
+            if ln in donut_lanes:
+                bar_sign = -1 if bar.side == "behind" else 1
+                if ring_sign == 0:
+                    clear = max(clear, ring.half_len + ring.outline)
+                elif ring_sign == bar_sign:
+                    clear = ring_shift + ring.half_len + ring.outline
+            return clear
+
         # screen-clockwise rings: sx = +1 when the pool's +x points right on screen
         c0 = cs[lanes[0]]
         p0, p1 = to_img(H, [c0, c0 + [1, 0]])
@@ -888,9 +920,9 @@ def main():
         if args.behind_swimmers:
             fp = np.zeros((h, w), np.uint8)
             for ln in donut_lanes:
-                cv2.fillPoly(fp, [np.int32(np.round(to_img(H, ring_footprint(cs[ln], ring, sx))))], 1)
+                cv2.fillPoly(fp, [np.int32(np.round(to_img(H, ring_footprint(ring_center(ln), ring, sx))))], 1)
             for ln in bar_lanes:
-                near, far = bar_geometry(cs[ln], paths[ln].direction(i), bar, ring.half_len)
+                near, far = bar_geometry(cs[ln], dirs[ln], bar, bar_clear(ln))
                 lo, hi = min(near, far) - 0.2, max(near, far) + 0.2
                 y0, y1 = cs[ln][1] - bar.width, cs[ln][1] + bar.width
                 cv2.fillPoly(fp, [np.int32(np.round(to_img(H, [[lo, y0], [hi, y0], [hi, y1], [lo, y1]])))], 1)
@@ -898,9 +930,9 @@ def main():
         for k in order:                                   # far lanes first
             ln = lanes[k]
             if ln in bar_lanes:
-                render_bar(out, cover, H, cs[ln], paths[ln].direction(i), vals[ln], bar, ring.half_len)
+                render_bar(out, cover, H, cs[ln], dirs[ln], vals[ln], bar, bar_clear(ln))
             if ln in donut_lanes:
-                render_ring(out, cover, H, cs[ln], vals[ln], ring, sx)
+                render_ring(out, cover, H, ring_center(ln), vals[ln], ring, sx)
         if args.debug:
             draw_lanes(out, H, geo)
             for ln, c in cs.items():
